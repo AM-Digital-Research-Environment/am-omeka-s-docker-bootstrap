@@ -137,4 +137,19 @@ reset_state
 detect "fresh HTTPS .env" true false omeka.example.edu 80
 assert_eq internal "${CADDY_TLS:-}" "fresh HTTPS .env: CADDY_TLS read back"
 
+# ── Unreadable .env (written by an earlier run as root) ──────────────────────
+
+if [[ "$(uname -s)" == Linux && ${EUID} -ne 0 ]]; then
+    chmod 000 "${ENV_FILE}"
+    err=$( (run_existing_install) 2>&1 >/dev/null )
+    rc=$?
+    chmod 600 "${ENV_FILE}"
+    assert_eq 1 "${rc}" "unreadable .env: run_existing_install exits 1"
+    assert_contains ".env is not readable by" "${err}" "unreadable .env: says so"
+    assert_contains "sudo" "${err}" "unreadable .env: suggests sudo"
+    assert_no_line_matching 'Permission denied' "${err}" "unreadable .env: no raw grep errors"
+else
+    skip "unreadable .env not checked (needs Linux and a non-root user)"
+fi
+
 finish

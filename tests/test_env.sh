@@ -130,7 +130,6 @@ PLAIN=value
 SPACED=value with trailing comment # here
 SINGLE='single # not a comment'
 DOUBLE="double # not a comment"
-INDENTED=   indented
   LEADING=leading spaces before the key
 EMPTY=
 TWICE=first
@@ -215,5 +214,15 @@ remove_admin_credentials
 after=$(cat "${ENV_FILE}")
 assert_no_line_matching '^OMEKA_ADMIN_' "${after}" "stray OMEKA_ADMIN_* outside the block removed"
 assert_line "KEEP_ME=1" "${after}" "line after a stray OMEKA_ADMIN_* kept"
+
+# ── Printing a password ──────────────────────────────────────────────────────
+
+# The admin password is shown through log_info; backslashes in it must come
+# out as typed (echo -e would turn \f into a form feed and stop at \c).
+backslashed='a\fb\nc\cd\\e'
+for fn in log_step log_ok log_warn log_error log_info; do
+    out=$("${fn}" "Password: ${backslashed}" 2>&1)
+    assert_contains "Password: ${backslashed}" "${out}" "${fn} prints backslashes as they are"
+done
 
 finish

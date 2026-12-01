@@ -4,8 +4,8 @@
 version: 2
 updates:
   # Monitor the actions used by .github/workflows/. setup.sh itself pins
-  # nothing: it installs Docker and Caddy from their upstream repositories and
-  # deploys the template's latest release tag.
+  # nothing: it installs Docker from its upstream repositories and deploys
+  # the template's latest release tag (whose compose files bring Caddy).
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:

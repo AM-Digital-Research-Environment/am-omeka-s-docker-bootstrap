@@ -25,7 +25,7 @@ At the end it prints the site's address and the admin login. **The admin passwor
 The commands above run the newest installer from `main`. For repeatable automation, replace `main` in the URL with a [release](https://github.com/AM-Digital-Research-Environment/am-omeka-s-docker-bootstrap/releases) tag. This pins the installer only; it still deploys the template's latest release unless you also pass `--ref <tag>`.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/AM-Digital-Research-Environment/am-omeka-s-docker-bootstrap/v1.0.0/setup.sh | bash
+curl -fsSL https://raw.githubusercontent.com/AM-Digital-Research-Environment/am-omeka-s-docker-bootstrap/v1.0.1/setup.sh | bash
 ```
 
 ## What the script does

@@ -69,12 +69,14 @@ NC='\033[0m' # No Colour
 
 # All logging goes to stderr: several helpers below are called inside
 # command substitution, where anything written to stdout would be captured
-# into the variable instead of shown to the user.
-log_step()  { echo >&2 -e "\n${BLUE}▸${NC} ${BOLD}$*${NC}"; }
-log_ok()    { echo >&2 -e "  ${GREEN}✔${NC} $*"; }
-log_warn()  { echo >&2 -e "  ${YELLOW}⚠${NC} $*"; }
-log_error() { echo >&2 -e "  ${RED}✖${NC} $*"; }
-log_info()  { echo >&2 -e "  ${CYAN}ℹ${NC} $*"; }
+# into the variable instead of shown to the user. Messages are printed as
+# they are (%s): they can hold passwords or paths with backslashes, which
+# `echo -e` would treat as escapes.
+log_step()  { printf >&2 '\n%b▸%b %b%s%b\n' "${BLUE}" "${NC}" "${BOLD}" "$*" "${NC}"; }
+log_ok()    { printf >&2 '  %b✔%b %s\n' "${GREEN}" "${NC}" "$*"; }
+log_warn()  { printf >&2 '  %b⚠%b %s\n' "${YELLOW}" "${NC}" "$*"; }
+log_error() { printf >&2 '  %b✖%b %s\n' "${RED}" "${NC}" "$*"; }
+log_info()  { printf >&2 '  %bℹ%b %s\n' "${CYAN}" "${NC}" "$*"; }
 
 # Interactivity: prompts must read from /dev/tty because with `curl | bash`
 # stdin is the script itself — a plain `read` would eat script lines.
@@ -209,13 +211,13 @@ parse_args() {
             -y|--yes|--non-interactive) NONINTERACTIVE=true ;;
             --edge)      EDGE=true ;;
             --ref)       BOOTSTRAP_REF="${2:?--ref needs a value}"; shift ;;
-            --ref=*)     BOOTSTRAP_REF="${1#*=}" ;;
+            --ref=*)     BOOTSTRAP_REF="${1#*=}"; : "${BOOTSTRAP_REF:?--ref needs a value}" ;;
             --dir)       OMEKA_INSTALL_DIR="${2:?--dir needs a value}"; shift ;;
-            --dir=*)     OMEKA_INSTALL_DIR="${1#*=}" ;;
+            --dir=*)     OMEKA_INSTALL_DIR="${1#*=}"; : "${OMEKA_INSTALL_DIR:?--dir needs a value}" ;;
             --domain)    OMEKA_DOMAIN="${2:?--domain needs a value}"; DOMAIN_NAME="${OMEKA_DOMAIN}"; shift ;;
-            --domain=*)  OMEKA_DOMAIN="${1#*=}"; DOMAIN_NAME="${OMEKA_DOMAIN}" ;;
+            --domain=*)  OMEKA_DOMAIN="${1#*=}"; : "${OMEKA_DOMAIN:?--domain needs a value}"; DOMAIN_NAME="${OMEKA_DOMAIN}" ;;
             --port)      OMEKA_HTTP_PORT="${2:?--port needs a value}"; shift ;;
-            --port=*)    OMEKA_HTTP_PORT="${1#*=}" ;;
+            --port=*)    OMEKA_HTTP_PORT="${1#*=}"; : "${OMEKA_HTTP_PORT:?--port needs a value}" ;;
             -h|--help)   usage; exit 0 ;;
             *)
                 log_error "Unknown option: $1 (see --help)"
@@ -405,7 +407,7 @@ install_docker_debian() {
     # Docker's official GPG key
     $SUDO install -m 0755 -d /etc/apt/keyrings
     curl -fsSL "https://download.docker.com/linux/${repo_distro}/gpg" | \
-        $SUDO gpg --dearmor -o /etc/apt/keyrings/docker.gpg
+        $SUDO gpg --batch --yes --dearmor -o /etc/apt/keyrings/docker.gpg
     $SUDO chmod a+r /etc/apt/keyrings/docker.gpg
 
     # Repository
@@ -517,8 +519,9 @@ checkout_release() {
 clone_repo() {
     log_step "Setting up Omeka S Docker"
 
-    # Are we already inside the cloned repo?
-    if [[ -f "docker-compose.yml" && -f "Dockerfile" && -f ".env.example" ]]; then
+    # Are we already inside the cloned repo? An explicit --dir /
+    # OMEKA_INSTALL_DIR wins over the current directory.
+    if [[ -z "${OMEKA_INSTALL_DIR:-}" && -f "docker-compose.yml" && -f "Dockerfile" && -f ".env.example" ]]; then
         PROJECT_DIR="$(pwd)"
         log_ok "Already inside the project directory: ${PROJECT_DIR}"
         use_existing_checkout
@@ -530,7 +533,8 @@ clone_repo() {
     install_dir=$(ask "Installation directory" "${default_dir}")
 
     if [[ -d "${install_dir}" && -f "${install_dir}/docker-compose.yml" ]]; then
-        PROJECT_DIR="${install_dir}"
+        # Absolute: later steps cd into it, then use ${PROJECT_DIR}/.env.
+        PROJECT_DIR="$(cd "${install_dir}" && pwd)"
         log_ok "Existing checkout found at ${PROJECT_DIR}"
         use_existing_checkout
         return
@@ -554,7 +558,7 @@ clone_repo() {
         $SUDO chown -R "$(id -u):$(id -g)" "${install_dir}"
     fi
 
-    PROJECT_DIR="${install_dir}"
+    PROJECT_DIR="$(cd "${install_dir}" && pwd)"
     log_ok "Cloned to ${PROJECT_DIR}"
 
     checkout_release
@@ -632,6 +636,14 @@ detect_existing_install() {
 # The stack is (re)started with the configuration it already has.
 run_existing_install() {
     log_step "Existing installation found at ${PROJECT_DIR}"
+    # A .env written by a run as root is root's, mode 0600. Reading it piece
+    # by piece would fail quietly and misread the site (HTTPS as HTTP), so
+    # stop here instead.
+    if [[ ! -r "${PROJECT_DIR}/.env" ]]; then
+        log_error "${PROJECT_DIR}/.env is not readable by $(id -un)."
+        log_info "Run this script again with sudo (or as root)."
+        exit 1
+    fi
     detect_existing_install
     log_ok "Keeping the existing configuration (.env is not modified)"
     if [[ "${ENABLE_HTTPS}" == "true" ]]; then
@@ -659,9 +671,18 @@ run_existing_install() {
 
 # ── HTTPS (the template's bundled Caddy)─────────────────────────────────────
 
-# A single DNS name, as Caddy and nginx expect it in SERVER_NAME.
+# A single DNS name, as Caddy and nginx expect it in SERVER_NAME. An all-digit
+# last label is refused: that is an IP address, for which Caddy issues no
+# Let's Encrypt certificate.
 valid_domain() {
-    [[ "$1" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$ ]]
+    [[ "$1" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$ ]] &&
+        [[ ! "$1" =~ \.[0-9]+$ ]]
+}
+
+# A TCP port, 1-65535, in plain decimal: no leading zero, which Bash
+# arithmetic would read as octal.
+valid_port() {
+    [[ "$1" =~ ^[1-9][0-9]{0,4}$ ]] && (( 10#$1 <= 65535 ))
 }
 
 ask_https() {
@@ -993,7 +1014,7 @@ configure_env() {
     # not published on the host at all.
     if [[ "${ENABLE_HTTPS}" != "true" ]]; then
         HTTP_PORT=$(ask "HTTP port for Omeka S" "${OMEKA_HTTP_PORT:-80}")
-        if [[ ! "${HTTP_PORT}" =~ ^[0-9]+$ ]] || (( HTTP_PORT < 1 || HTTP_PORT > 65535 )); then
+        if ! valid_port "${HTTP_PORT}"; then
             log_error "'${HTTP_PORT}' is not a valid port number."
             exit 1
         fi
@@ -1187,7 +1208,7 @@ launch() {
 
     log_info "Building the Docker image (this may take a few minutes on first run)..."
     if ! $COMPOSE_CMD build --pull 2>&1 | while IFS= read -r line; do
-        echo >&2 -e "    ${line}"
+        printf >&2 '    %s\n' "${line}"
     done; then
         log_error "Building the Docker image failed (see the output above)."
         log_info "A network hiccup is the usual cause: simply run this script again."
@@ -1302,8 +1323,8 @@ DONE
     if [[ -n "${ADMIN_PASSWORD}" ]]; then
         echo -e "  ${BOLD}Admin login${NC} ${YELLOW}(shown only this once, not saved anywhere: store it now,${NC}"
         echo -e "  ${YELLOW}e.g. in a password manager)${NC}"
-        echo -e "    Email:    ${BOLD}${ADMIN_EMAIL}${NC}"
-        echo -e "    Password: ${BOLD}${ADMIN_PASSWORD}${NC}"
+        printf '    Email:    %b%s%b\n' "${BOLD}" "${ADMIN_EMAIL}" "${NC}"
+        printf '    Password: %b%s%b\n' "${BOLD}" "${ADMIN_PASSWORD}" "${NC}"
         echo -e "    Log in at ${CYAN}${url}/login${NC}. Change the password later under your"
         echo -e "    user's Password tab in the Omeka admin."
         echo ""

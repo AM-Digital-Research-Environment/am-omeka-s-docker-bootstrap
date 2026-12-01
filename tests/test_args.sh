@@ -79,6 +79,12 @@ for flag in --ref --dir --domain --port; do
     err=$( (parse_args "${flag}" "") 2>&1 >/dev/null )
     rc=$?
     assert_true "${flag} with an empty value fails (got ${rc})" test "${rc}" -ne 0
+    # So does the --flag= form.
+    reset_args
+    err=$( (parse_args "${flag}=") 2>&1 >/dev/null )
+    rc=$?
+    assert_true "${flag}= fails (got ${rc})" test "${rc}" -ne 0
+    assert_contains "${flag} needs a value" "${err}" "${flag}= says it needs a value"
 done
 
 # ── --help ───────────────────────────────────────────────────────────────────
