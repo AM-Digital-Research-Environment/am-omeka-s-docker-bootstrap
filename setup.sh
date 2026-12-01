@@ -209,13 +209,13 @@ parse_args() {
             -y|--yes|--non-interactive) NONINTERACTIVE=true ;;
             --edge)      EDGE=true ;;
             --ref)       BOOTSTRAP_REF="${2:?--ref needs a value}"; shift ;;
-            --ref=*)     BOOTSTRAP_REF="${1#*=}" ;;
+            --ref=*)     BOOTSTRAP_REF="${1#*=}"; : "${BOOTSTRAP_REF:?--ref needs a value}" ;;
             --dir)       OMEKA_INSTALL_DIR="${2:?--dir needs a value}"; shift ;;
-            --dir=*)     OMEKA_INSTALL_DIR="${1#*=}" ;;
+            --dir=*)     OMEKA_INSTALL_DIR="${1#*=}"; : "${OMEKA_INSTALL_DIR:?--dir needs a value}" ;;
             --domain)    OMEKA_DOMAIN="${2:?--domain needs a value}"; DOMAIN_NAME="${OMEKA_DOMAIN}"; shift ;;
-            --domain=*)  OMEKA_DOMAIN="${1#*=}"; DOMAIN_NAME="${OMEKA_DOMAIN}" ;;
+            --domain=*)  OMEKA_DOMAIN="${1#*=}"; : "${OMEKA_DOMAIN:?--domain needs a value}"; DOMAIN_NAME="${OMEKA_DOMAIN}" ;;
             --port)      OMEKA_HTTP_PORT="${2:?--port needs a value}"; shift ;;
-            --port=*)    OMEKA_HTTP_PORT="${1#*=}" ;;
+            --port=*)    OMEKA_HTTP_PORT="${1#*=}"; : "${OMEKA_HTTP_PORT:?--port needs a value}" ;;
             -h|--help)   usage; exit 0 ;;
             *)
                 log_error "Unknown option: $1 (see --help)"
