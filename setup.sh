@@ -677,6 +677,12 @@ valid_domain() {
         [[ ! "$1" =~ \.[0-9]+$ ]]
 }
 
+# A TCP port, 1-65535, in plain decimal: no leading zero, which Bash
+# arithmetic would read as octal.
+valid_port() {
+    [[ "$1" =~ ^[1-9][0-9]{0,4}$ ]] && (( 10#$1 <= 65535 ))
+}
+
 ask_https() {
     log_step "HTTPS Configuration"
 
@@ -1006,7 +1012,7 @@ configure_env() {
     # not published on the host at all.
     if [[ "${ENABLE_HTTPS}" != "true" ]]; then
         HTTP_PORT=$(ask "HTTP port for Omeka S" "${OMEKA_HTTP_PORT:-80}")
-        if [[ ! "${HTTP_PORT}" =~ ^[0-9]+$ ]] || (( HTTP_PORT < 1 || HTTP_PORT > 65535 )); then
+        if ! valid_port "${HTTP_PORT}"; then
             log_error "'${HTTP_PORT}' is not a valid port number."
             exit 1
         fi
