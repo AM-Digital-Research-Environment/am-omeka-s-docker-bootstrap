@@ -405,7 +405,7 @@ install_docker_debian() {
     # Docker's official GPG key
     $SUDO install -m 0755 -d /etc/apt/keyrings
     curl -fsSL "https://download.docker.com/linux/${repo_distro}/gpg" | \
-        $SUDO gpg --dearmor -o /etc/apt/keyrings/docker.gpg
+        $SUDO gpg --batch --yes --dearmor -o /etc/apt/keyrings/docker.gpg
     $SUDO chmod a+r /etc/apt/keyrings/docker.gpg
 
     # Repository
