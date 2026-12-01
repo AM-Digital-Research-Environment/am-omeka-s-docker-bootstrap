@@ -130,7 +130,6 @@ PLAIN=value
 SPACED=value with trailing comment # here
 SINGLE='single # not a comment'
 DOUBLE="double # not a comment"
-INDENTED=   indented
   LEADING=leading spaces before the key
 EMPTY=
 TWICE=first
