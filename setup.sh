@@ -517,8 +517,9 @@ checkout_release() {
 clone_repo() {
     log_step "Setting up Omeka S Docker"
 
-    # Are we already inside the cloned repo?
-    if [[ -f "docker-compose.yml" && -f "Dockerfile" && -f ".env.example" ]]; then
+    # Are we already inside the cloned repo? An explicit --dir /
+    # OMEKA_INSTALL_DIR wins over the current directory.
+    if [[ -z "${OMEKA_INSTALL_DIR:-}" && -f "docker-compose.yml" && -f "Dockerfile" && -f ".env.example" ]]; then
         PROJECT_DIR="$(pwd)"
         log_ok "Already inside the project directory: ${PROJECT_DIR}"
         use_existing_checkout
@@ -530,7 +531,8 @@ clone_repo() {
     install_dir=$(ask "Installation directory" "${default_dir}")
 
     if [[ -d "${install_dir}" && -f "${install_dir}/docker-compose.yml" ]]; then
-        PROJECT_DIR="${install_dir}"
+        # Absolute: later steps cd into it, then use ${PROJECT_DIR}/.env.
+        PROJECT_DIR="$(cd "${install_dir}" && pwd)"
         log_ok "Existing checkout found at ${PROJECT_DIR}"
         use_existing_checkout
         return
@@ -554,7 +556,7 @@ clone_repo() {
         $SUDO chown -R "$(id -u):$(id -g)" "${install_dir}"
     fi
 
-    PROJECT_DIR="${install_dir}"
+    PROJECT_DIR="$(cd "${install_dir}" && pwd)"
     log_ok "Cloned to ${PROJECT_DIR}"
 
     checkout_release
