@@ -669,9 +669,12 @@ run_existing_install() {
 
 # ── HTTPS (the template's bundled Caddy)─────────────────────────────────────
 
-# A single DNS name, as Caddy and nginx expect it in SERVER_NAME.
+# A single DNS name, as Caddy and nginx expect it in SERVER_NAME. An all-digit
+# last label is refused: that is an IP address, for which Caddy issues no
+# Let's Encrypt certificate.
 valid_domain() {
-    [[ "$1" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$ ]]
+    [[ "$1" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$ ]] &&
+        [[ ! "$1" =~ \.[0-9]+$ ]]
 }
 
 ask_https() {

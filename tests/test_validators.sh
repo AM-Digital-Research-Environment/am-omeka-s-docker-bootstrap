@@ -14,7 +14,8 @@ done
 for d in "" localhost Example.com "http://example.com" "example.com/" \
     "example.com:443" -a.com a-.com a..com .a.com a.com. "a b.com" \
     "*.example.com" exa_mple.com "omeka.example.edu'" 'omeka.example.edu"' \
-    "omeka.example.edu;rm" $'omeka.example.edu\nevil.com'; do
+    "omeka.example.edu;rm" $'omeka.example.edu\nevil.com' \
+    127.0.0.1 203.0.113.10 example.123; do
     assert_false "valid_domain rejects '${d}'" valid_domain "${d}"
 done
 
