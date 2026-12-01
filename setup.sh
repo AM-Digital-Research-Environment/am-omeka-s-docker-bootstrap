@@ -634,6 +634,14 @@ detect_existing_install() {
 # The stack is (re)started with the configuration it already has.
 run_existing_install() {
     log_step "Existing installation found at ${PROJECT_DIR}"
+    # A .env written by a run as root is root's, mode 0600. Reading it piece
+    # by piece would fail quietly and misread the site (HTTPS as HTTP), so
+    # stop here instead.
+    if [[ ! -r "${PROJECT_DIR}/.env" ]]; then
+        log_error "${PROJECT_DIR}/.env is not readable by $(id -un)."
+        log_info "Run this script again with sudo (or as root)."
+        exit 1
+    fi
     detect_existing_install
     log_ok "Keeping the existing configuration (.env is not modified)"
     if [[ "${ENABLE_HTTPS}" == "true" ]]; then
