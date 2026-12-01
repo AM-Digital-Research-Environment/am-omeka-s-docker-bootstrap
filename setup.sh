@@ -69,12 +69,14 @@ NC='\033[0m' # No Colour
 
 # All logging goes to stderr: several helpers below are called inside
 # command substitution, where anything written to stdout would be captured
-# into the variable instead of shown to the user.
-log_step()  { echo >&2 -e "\n${BLUE}▸${NC} ${BOLD}$*${NC}"; }
-log_ok()    { echo >&2 -e "  ${GREEN}✔${NC} $*"; }
-log_warn()  { echo >&2 -e "  ${YELLOW}⚠${NC} $*"; }
-log_error() { echo >&2 -e "  ${RED}✖${NC} $*"; }
-log_info()  { echo >&2 -e "  ${CYAN}ℹ${NC} $*"; }
+# into the variable instead of shown to the user. Messages are printed as
+# they are (%s): they can hold passwords or paths with backslashes, which
+# `echo -e` would treat as escapes.
+log_step()  { printf >&2 '\n%b▸%b %b%s%b\n' "${BLUE}" "${NC}" "${BOLD}" "$*" "${NC}"; }
+log_ok()    { printf >&2 '  %b✔%b %s\n' "${GREEN}" "${NC}" "$*"; }
+log_warn()  { printf >&2 '  %b⚠%b %s\n' "${YELLOW}" "${NC}" "$*"; }
+log_error() { printf >&2 '  %b✖%b %s\n' "${RED}" "${NC}" "$*"; }
+log_info()  { printf >&2 '  %bℹ%b %s\n' "${CYAN}" "${NC}" "$*"; }
 
 # Interactivity: prompts must read from /dev/tty because with `curl | bash`
 # stdin is the script itself — a plain `read` would eat script lines.
@@ -1206,7 +1208,7 @@ launch() {
 
     log_info "Building the Docker image (this may take a few minutes on first run)..."
     if ! $COMPOSE_CMD build --pull 2>&1 | while IFS= read -r line; do
-        echo >&2 -e "    ${line}"
+        printf >&2 '    %s\n' "${line}"
     done; then
         log_error "Building the Docker image failed (see the output above)."
         log_info "A network hiccup is the usual cause: simply run this script again."
@@ -1321,8 +1323,8 @@ DONE
     if [[ -n "${ADMIN_PASSWORD}" ]]; then
         echo -e "  ${BOLD}Admin login${NC} ${YELLOW}(shown only this once, not saved anywhere: store it now,${NC}"
         echo -e "  ${YELLOW}e.g. in a password manager)${NC}"
-        echo -e "    Email:    ${BOLD}${ADMIN_EMAIL}${NC}"
-        echo -e "    Password: ${BOLD}${ADMIN_PASSWORD}${NC}"
+        printf '    Email:    %b%s%b\n' "${BOLD}" "${ADMIN_EMAIL}" "${NC}"
+        printf '    Password: %b%s%b\n' "${BOLD}" "${ADMIN_PASSWORD}" "${NC}"
         echo -e "    Log in at ${CYAN}${url}/login${NC}. Change the password later under your"
         echo -e "    user's Password tab in the Omeka admin."
         echo ""
