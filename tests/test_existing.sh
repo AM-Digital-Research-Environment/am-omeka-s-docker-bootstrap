@@ -43,11 +43,11 @@ EOF
 detect "tls overlay" true false omeka.example.edu 80
 assert_eq internal "${CADDY_TLS:-}" "tls overlay: CADDY_TLS read from .env"
 
-# The shell's CADDY_TLS wins over .env, as in Compose.
+# .env wins over the shell's CADDY_TLS: compose() hides the shell's value.
 reset_state
 CADDY_TLS=acme
 detect "tls overlay, CADDY_TLS in the shell" true false omeka.example.edu 80
-assert_eq acme "${CADDY_TLS}" "tls overlay: the shell's CADDY_TLS wins"
+assert_eq internal "${CADDY_TLS}" "tls overlay: .env wins over the shell's CADDY_TLS"
 
 # The overlay listed among several files, quoted, with a comment.
 reset_state
@@ -56,6 +56,14 @@ COMPOSE_FILE='docker-compose.yml:compose.immutable.yml:compose.tls.yml'
 SERVER_NAME=omeka.example.edu # the public name
 EOF
 detect "tls overlay among other files" true false omeka.example.edu 80
+
+# Quoted values followed by a comment.
+reset_state
+cat > "${ENV_FILE}" << 'EOF'
+COMPOSE_FILE='docker-compose.yml:compose.tls.yml' # HTTPS
+SERVER_NAME="omeka.example.edu"   # the public name
+EOF
+detect "tls overlay, comments after quotes" true false omeka.example.edu 80
 
 # A similarly named file is not the overlay.
 reset_state

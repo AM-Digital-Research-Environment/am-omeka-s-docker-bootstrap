@@ -16,6 +16,8 @@ _skipped=0
 
 # Scratch directory for this test file, removed on exit.
 TEST_TMP="$(mktemp -d "${TMPDIR:-/tmp}/setup-sh-tests.XXXXXX")"
+# Resolved, so that paths compare equal to `pwd` (macOS: TMPDIR ends in a slash).
+TEST_TMP="$(cd "${TEST_TMP}" && pwd)"
 trap 'rm -rf "${TEST_TMP}"' EXIT
 
 pass() { _passed=$((_passed + 1)); }

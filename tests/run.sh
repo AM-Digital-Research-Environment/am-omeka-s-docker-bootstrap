@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Runs the setup.sh unit tests: every tests/test_*.sh in its own bash process.
-# Plain Bash, no framework. Works on Linux and in Git Bash on Windows.
+# Plain Bash, no framework. Works on Linux, on macOS and in
+# Git Bash on Windows.
 #
 #   bash tests/run.sh                 # all files
 #   bash tests/run.sh tests/test_env.sh   # selected files

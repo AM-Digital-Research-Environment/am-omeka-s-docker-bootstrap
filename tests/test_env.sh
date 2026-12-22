@@ -132,6 +132,9 @@ SINGLE='single # not a comment'
 DOUBLE="double # not a comment"
   LEADING=leading spaces before the key
 EMPTY=
+SINGLE_COMMENT='single # kept' # it's dropped
+DOUBLE_COMMENT="double # kept" # "dropped"
+export EXPORTED=yes
 TWICE=first
 TWICE=second
 NOT_A_PREFIX_MATCH=wrong
@@ -141,6 +144,9 @@ assert_eq "value with trailing comment" "$(env_value SPACED)" "env_value: strips
 assert_eq "single # not a comment" "$(env_value SINGLE)" "env_value: single-quoted value kept whole"
 assert_eq "double # not a comment" "$(env_value DOUBLE)" "env_value: double-quoted value kept whole"
 assert_eq "leading spaces before the key" "$(env_value LEADING)" "env_value: key with leading spaces"
+assert_eq "single # kept" "$(env_value SINGLE_COMMENT)" "env_value: comment after a single-quoted value"
+assert_eq "double # kept" "$(env_value DOUBLE_COMMENT)" "env_value: comment after a double-quoted value"
+assert_eq "yes" "$(env_value EXPORTED)" "env_value: 'export KEY=value'"
 assert_eq "" "$(env_value EMPTY)" "env_value: empty value"
 assert_eq "second" "$(env_value TWICE)" "env_value: last assignment wins"
 assert_eq "" "$(env_value PREFIX_MATCH)" "env_value: no match on a key suffix"
@@ -214,6 +220,29 @@ remove_admin_credentials
 after=$(cat "${ENV_FILE}")
 assert_no_line_matching '^OMEKA_ADMIN_' "${after}" "stray OMEKA_ADMIN_* outside the block removed"
 assert_line "KEEP_ME=1" "${after}" "line after a stray OMEKA_ADMIN_* kept"
+
+# A missing or misplaced marker must not take the settings after it along.
+for broken in no-end no-start swapped; do
+    set_common
+    ENABLE_HTTPS=true
+    DOMAIN_NAME=omeka.example.edu
+    write_env_file
+    awk -v how="${broken}" -v s="${ADMIN_BLOCK_START}" -v e="${ADMIN_BLOCK_END}" '
+        $0 == s && how == "no-start" { next }
+        $0 == e && how == "no-end" { next }
+        $0 == s && how == "swapped" { print e; next }
+        $0 == e && how == "swapped" { print s; next }
+        { print }' "${ENV_FILE}" > "${ENV_FILE}.new"
+    mv "${ENV_FILE}.new" "${ENV_FILE}"
+    settings=$(grep -v -e '^#' -e '^$' -e '^OMEKA_ADMIN_' "${ENV_FILE}")
+    remove_admin_credentials
+    after=$(cat "${ENV_FILE}")
+    assert_eq "${settings}" "$(grep -v -e '^#' -e '^$' <<< "${after}")" "marker ${broken}: all other settings kept"
+    assert_no_line_matching '^# >>>\|^# <<<' "${after}" "marker ${broken}: no marker left"
+done
+
+assert_false "a MySQL password with a backslash is refused" eval '(mysql_password_check "a\\b") 2>/dev/null'
+assert_true "a MySQL password with \$ and # is accepted" mysql_password_check "${tricky_mysql}"
 
 # ── Printing a password ──────────────────────────────────────────────────────
 
