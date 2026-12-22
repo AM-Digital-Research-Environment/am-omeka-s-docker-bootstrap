@@ -742,8 +742,8 @@ clone_repo() {
         install_dir=$(ask "Installation directory" "${OMEKA_INSTALL_DIR:-/opt/omeka-s}")
         # A prompt does not expand ~, and a relative path must survive a cd.
         case "${install_dir}" in
-            "~")   install_dir="${HOME}" ;;
-            "~/"*) install_dir="${HOME}/${install_dir#??}" ;;
+            \~)   install_dir="${HOME}" ;;
+            \~/*) install_dir="${HOME}/${install_dir#??}" ;;
             /*)    ;;
             *)     install_dir="$(pwd)/${install_dir}" ;;
         esac
