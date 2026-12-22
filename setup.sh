@@ -46,8 +46,8 @@
 # Without a TTY (CI, cron), the script automatically switches to
 # non-interactive mode and accepts all defaults.
 #
-# Exit status: 0 on success, 2 when the stack was started but did not become
-# healthy in time, 1 for any other error.
+# Exit status: 0 on success, 2 when the services did not start or did not
+# become healthy in time, 1 for any other error.
 #
 # For tests: SETUP_SH_NO_MAIN=1 defines everything without running main, so
 # the script can be sourced.
@@ -78,9 +78,21 @@ log_warn()  { printf >&2 '  %b⚠%b %s\n' "${YELLOW}" "${NC}" "$*"; }
 log_error() { printf >&2 '  %b✖%b %s\n' "${RED}" "${NC}" "$*"; }
 log_info()  { printf >&2 '  %bℹ%b %s\n' "${CYAN}" "${NC}" "$*"; }
 
+# Bash 4's ${x,,} would do, but this also runs in the Bash 3.2 of macOS, where
+# the unit tests are run too.
+lower() { printf '%s\n' "$1" | tr '[:upper:]' '[:lower:]'; }
+
+# Prints true or false for the usual spellings of a switch (true/yes/y/on/1).
+normalize_bool() {
+    case "$(lower "$1")" in
+        true|yes|y|on|1) echo true ;;
+        *)               echo false ;;
+    esac
+}
+
 # Interactivity: prompts must read from /dev/tty because with `curl | bash`
 # stdin is the script itself — a plain `read` would eat script lines.
-NONINTERACTIVE="${NONINTERACTIVE:-false}"
+NONINTERACTIVE="$(normalize_bool "${NONINTERACTIVE:-false}")"
 
 detect_interactivity() {
     # -r/-w on /dev/tty can succeed without a controlling terminal, so try to
@@ -91,29 +103,40 @@ detect_interactivity() {
     fi
 }
 
+# Reads one line from the terminal into REPLY. A closed terminal ends the
+# script: going on with an empty answer would repeat some prompts forever.
+read_tty() {
+    REPLY=""
+    if ! read -r REPLY < /dev/tty && [[ -z "${REPLY}" ]]; then
+        echo >&2 ""
+        log_error "No answer: the terminal was closed. Stopping."
+        exit 1
+    fi
+}
+
 ask() {
-    local prompt="$1" default="$2" reply=""
+    local prompt="$1" default="$2" REPLY
     if [[ "${NONINTERACTIVE}" == "true" ]]; then
-        log_info "${prompt}: ${default} (default)"
-        echo "${default}"
+        log_info "${prompt}: ${default} (no prompt)"
+        printf '%s\n' "${default}"
         return
     fi
     echo >&2 -en "  ${CYAN}?${NC} ${prompt} [${default}]: "
-    read -r reply < /dev/tty || reply=""
-    echo "${reply:-$default}"
+    read_tty
+    printf '%s\n' "${REPLY:-$default}"
 }
 
 ask_yes_no() {
-    local prompt="$1" default="${2:-y}" reply=""
+    local prompt="$1" default="${2:-y}" reply REPLY
     if [[ "${NONINTERACTIVE}" == "true" ]]; then
         reply="$default"
         log_info "${prompt} ${reply} (default)"
     else
         echo >&2 -en "  ${CYAN}?${NC} ${prompt} [${default}]: "
-        read -r reply < /dev/tty || reply=""
-        reply="${reply:-$default}"
+        read_tty
+        reply="${REPLY:-$default}"
     fi
-    [[ "${reply,,}" == "y" || "${reply,,}" == "yes" ]]
+    [[ "$(normalize_bool "${reply}")" == true ]]
 }
 
 banner() {
@@ -173,8 +196,8 @@ Additional environment variables (fresh installs only):
 HTTPS uses the template's bundled Caddy (template v2.9.0 or later): the
 domain must point to this server and ports 80 and 443 must be free.
 
-Exit status: 0 on success, 2 when the stack was started but did not become
-healthy in time, 1 for any other error.
+Exit status: 0 on success, 2 when the services did not start or did not
+become healthy in time, 1 for any other error.
 USAGE
 }
 
@@ -186,11 +209,13 @@ HTTP_PORT="${OMEKA_HTTP_PORT:-80}"
 EXISTING_INSTALL=false     # true when the project directory already has a .env
 LEGACY_HOST_PROXY=false    # true for an old .env with Caddy on the host
 PROJECT_DIR=""
-COMPOSE_CMD="docker compose"
+COMPOSE_CMD="docker compose"   # "sudo docker compose" without direct access
+MIN_COMPOSE_VERSION="2.24.4"   # what the template requires
+STAGING_DIR=""             # unfinished clone, removed on exit
 SUDO=""
 DISTRO_ID=""
 DISTRO_NAME=""
-EDGE="${BOOTSTRAP_EDGE:-false}"
+EDGE="$(normalize_bool "${BOOTSTRAP_EDGE:-false}")"
 BOOTSTRAP_REF="${BOOTSTRAP_REF:-}"
 DEPLOYED_REF=""
 ADMIN_EMAIL=""
@@ -226,6 +251,42 @@ parse_args() {
         esac
         shift
     done
+}
+
+# True when the directory this run will most likely use already has a .env.
+# Only a guess before the directory prompt; clone_repo decides.
+targets_installed_site() {
+    if [[ -n "${OMEKA_INSTALL_DIR:-}" ]]; then
+        [[ -f "${OMEKA_INSTALL_DIR}/.env" ]]
+    elif is_template_checkout .; then
+        [[ -f .env ]]
+    else
+        [[ -f /opt/omeka-s/.env ]]
+    fi
+}
+
+# Rejects unusable settings before anything is installed or downloaded. On an
+# installed site these settings are ignored, so they are not checked.
+validate_inputs() {
+    if targets_installed_site; then
+        return
+    fi
+    if [[ -n "${DOMAIN_NAME}" ]]; then
+        check_domain_name
+        check_tls_settings
+    elif ! valid_port "${OMEKA_HTTP_PORT:-80}"; then
+        log_error "'${OMEKA_HTTP_PORT}' is not a valid port number (--port / OMEKA_HTTP_PORT)."
+        exit 1
+    fi
+    if [[ -n "${DOMAIN_NAME}" && -n "${OMEKA_HTTP_PORT:-}" ]]; then
+        log_warn "--port is ignored with --domain: HTTPS always uses ports 80 and 443."
+    fi
+    if [[ -n "${OMEKA_ADMIN_EMAIL:-}" ]] && ! valid_email "${OMEKA_ADMIN_EMAIL}"; then
+        log_error "OMEKA_ADMIN_EMAIL '${OMEKA_ADMIN_EMAIL}' is not a valid email address."
+        exit 1
+    fi
+    mysql_password_check "${MYSQL_PASSWORD:-}"
+    env_quote_check "OMEKA_ADMIN_PASSWORD" "${OMEKA_ADMIN_PASSWORD:-}"
 }
 
 # ── Pre-flight checks ───────────────────────────────────────────────────────
@@ -325,56 +386,162 @@ install_docker() {
         log_ok "Docker Compose v2: $(docker compose version --short 2>/dev/null)"
     else
         log_error "Docker Compose v2 plugin not found."
-        case "${DISTRO_ID}" in
-            ubuntu|debian|linuxmint|pop)
-                log_info "Install it with: ${SUDO:+${SUDO} }apt-get install docker-compose-plugin" ;;
-            fedora)
-                log_info "Install it with: ${SUDO:+${SUDO} }dnf install docker-compose-plugin" ;;
-            centos|rhel|rocky|almalinux|ol)
-                log_info "Install it with: ${SUDO:+${SUDO} }yum install docker-compose-plugin" ;;
-            *)
-                log_info "Install Docker's Compose v2 plugin: https://docs.docker.com/compose/install/linux/" ;;
-        esac
-        log_info "(It comes from Docker's own package repository, not the distribution's.)"
+        compose_install_hint
         exit 1
     fi
 
-    # Ensure Docker daemon is running
-    if ! docker info &>/dev/null; then
-        log_info "Starting Docker daemon..."
-        $SUDO systemctl start docker
-        $SUDO systemctl enable docker
-    fi
-    log_ok "Docker daemon is running"
+    connect_to_docker
+    offer_docker_group
+}
 
-    # Add current user to docker group (avoids requiring sudo for docker commands)
-    if [[ $EUID -ne 0 ]] && ! groups | grep -qw docker; then
-        log_info "Adding your user to the 'docker' group..."
-        $SUDO usermod -aG docker "$USER"
-        log_warn "You may need to log out and back in for group changes to take effect."
-        log_info "For now, the script will use sudo for docker commands."
-        # Use sudo for compose for the rest of this script
-        COMPOSE_CMD="sudo docker compose"
-    else
+compose_install_hint() {
+    local manager
+    case "$(distro_family)" in
+        debian) manager="apt-get" ;;
+        fedora) manager="dnf" ;;
+        rhel)   manager="yum" ;;
+        *)
+            log_info "Install Docker's Compose v2 plugin: https://docs.docker.com/compose/install/linux/"
+            return
+            ;;
+    esac
+    log_info "Install it with: ${SUDO:+${SUDO} }${manager} install docker-compose-plugin"
+    log_info "(It comes from Docker's own package repository, not the distribution's.)"
+}
+
+# Succeeds, and sets COMPOSE_CMD, when the daemon answers this user directly
+# or through sudo.
+docker_reachable() {
+    if docker info &>/dev/null; then
         COMPOSE_CMD="docker compose"
+    elif [[ -n "${SUDO}" ]] && $SUDO docker info &>/dev/null; then
+        COMPOSE_CMD="${SUDO} docker compose"
+    else
+        return 1
     fi
 }
+
+connect_to_docker() {
+    if ! docker_reachable; then
+        log_info "Starting Docker daemon..."
+        if command -v systemctl &>/dev/null; then
+            $SUDO systemctl enable --now docker || true
+        else
+            $SUDO service docker start || true
+        fi
+        if ! docker_reachable; then
+            log_error "The Docker daemon does not answer. See why with:"
+            log_info "  ${SUDO:+${SUDO} }docker info"
+            exit 1
+        fi
+    fi
+    log_ok "Docker daemon is running"
+}
+
+# The docker group is as powerful as root, so it is the user's decision, and
+# never made without prompts.
+offer_docker_group() {
+    if [[ "${COMPOSE_CMD}" == "docker compose" ]]; then
+        return
+    fi
+    log_info "Your user has no direct access to Docker: this script uses sudo for it."
+    if [[ "${NONINTERACTIVE}" == "true" ]]; then
+        return
+    fi
+    log_info "Members of the 'docker' group need no sudo, but can do anything root can."
+    if ask_yes_no "Add your user to the 'docker' group?" "n"; then
+        $SUDO usermod -aG docker "$(id -un)"
+        log_ok "Added. It takes effect the next time you log in."
+    fi
+}
+
+# version_at_least <version> <minimum>: compares major.minor.patch. A leading
+# "v" and a suffix such as "-ubuntu1" are ignored. Exit status 2: not a version.
+version_at_least() {
+    local re='^v?([0-9]+)\.([0-9]+)(\.([0-9]+))?' have
+    [[ "$1" =~ $re ]] || return 2
+    have=$(( 10#${BASH_REMATCH[1]} * 1000000 + 10#${BASH_REMATCH[2]} * 1000 + 10#${BASH_REMATCH[4]:-0} ))
+    [[ "$2" =~ $re ]] || return 2
+    (( have >= 10#${BASH_REMATCH[1]} * 1000000 + 10#${BASH_REMATCH[2]} * 1000 + 10#${BASH_REMATCH[4]:-0} ))
+}
+
+# A new installation needs a recent Compose. An installed site only gets a
+# warning: it may well run on an older template.
+check_compose_version() {
+    local version rc=0
+    version=$(docker compose version --short 2>/dev/null || true)
+    version_at_least "${version}" "${MIN_COMPOSE_VERSION}" || rc=$?
+    case "${rc}" in
+        0) return ;;
+        2)
+            log_warn "Cannot tell the Docker Compose version ('${version}'); ${MIN_COMPOSE_VERSION} or later is needed."
+            return
+            ;;
+    esac
+    if [[ "${EXISTING_INSTALL}" == "true" ]]; then
+        log_warn "Docker Compose ${version} is old: current templates need ${MIN_COMPOSE_VERSION} or later."
+        return
+    fi
+    log_error "Docker Compose ${version} is too old: the template needs ${MIN_COMPOSE_VERSION} or later."
+    log_info "Update Docker and its Compose plugin, then run this script again."
+    compose_install_hint
+    exit 1
+}
+
+# The package family of DISTRO_ID: debian, fedora, rhel or other.
+distro_family() {
+    case "${DISTRO_ID}" in
+        ubuntu|debian|linuxmint|pop)       echo debian ;;
+        fedora)                            echo fedora ;;
+        centos|rhel|rocky|almalinux|ol)    echo rhel ;;
+        *)                                 echo other ;;
+    esac
+}
+
+# apt-get without dialogs (debconf, needrestart). It waits up to 5 minutes for
+# the dpkg lock: new servers often run automatic updates just after booting.
+apt_get() {
+    $SUDO env DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 LC_ALL=C \
+        apt-get -o DPkg::Lock::Timeout=300 "$@"
+}
+
+# `apt-get update` takes another lock, which that timeout does not cover.
+apt_update() {
+    local out tries=30
+    while ! out=$(apt_get update -qq 2>&1); do
+        if [[ "${out}" != *"Could not get lock"* ]] || (( --tries == 0 )); then
+            printf >&2 '%s\n' "${out}"
+            log_error "Updating the package lists failed (see above)."
+            exit 1
+        fi
+        if (( tries == 29 )); then
+            log_info "Waiting for another package manager to finish (automatic updates?)..."
+        fi
+        sleep 10
+    done
+}
+
+# Installs packages with the distribution's package manager.
+pkg_install() {
+    case "$(distro_family)" in
+        debian) apt_get install -y -qq "$@" >/dev/null ;;
+        fedora) $SUDO dnf install -y "$@" >/dev/null ;;
+        rhel)   $SUDO yum install -y "$@" >/dev/null ;;
+        *)      return 1 ;;
+    esac
+}
+
+DOCKER_PACKAGES=(docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin)
 
 # Adds Docker's package repository and installs Docker Engine with the
 # Compose and Buildx plugins. Packages only: no daemon start, systemd or
 # group changes, so it also runs in a plain distro container. Needs only
 # DISTRO_ID (detect_distro) and SUDO.
 install_docker_packages() {
-    case "${DISTRO_ID}" in
-        ubuntu|debian|linuxmint|pop)
-            install_docker_debian
-            ;;
-        fedora)
-            install_docker_fedora
-            ;;
-        centos|rhel|rocky|almalinux|ol)
-            install_docker_rhel
-            ;;
+    case "$(distro_family)" in
+        debian) install_docker_debian ;;
+        fedora) install_docker_fedora ;;
+        rhel)   install_docker_rhel ;;
         *)
             # Try the convenience script as a fallback
             log_warn "Unsupported distro '${DISTRO_ID}'. Trying Docker's convenience script..."
@@ -387,8 +554,8 @@ install_docker_debian() {
     log_info "Installing Docker for Debian/Ubuntu..."
 
     # Prerequisites
-    $SUDO apt-get update -qq
-    $SUDO apt-get install -y -qq ca-certificates curl gnupg >/dev/null
+    apt_update
+    pkg_install ca-certificates curl gnupg
 
     # Docker publishes packages for Debian and Ubuntu only. Linux Mint and
     # Pop!_OS are Ubuntu derivatives: they use Ubuntu's repository, under the
@@ -415,16 +582,15 @@ install_docker_debian() {
         $SUDO tee /etc/apt/sources.list.d/docker.list >/dev/null
 
     # Install
-    $SUDO apt-get update -qq
-    $SUDO apt-get install -y -qq docker-ce docker-ce-cli containerd.io \
-        docker-buildx-plugin docker-compose-plugin >/dev/null
+    apt_update
+    pkg_install "${DOCKER_PACKAGES[@]}"
 }
 
 install_docker_fedora() {
     log_info "Installing Docker for Fedora..."
 
     local repo_url="https://download.docker.com/linux/fedora/docker-ce.repo"
-    $SUDO dnf -y install dnf-plugins-core >/dev/null
+    pkg_install dnf-plugins-core
     # Fedora 41+ ships dnf5, whose config-manager has a different syntax.
     # Errors stay visible: a failure here would otherwise end the script
     # silently under `set -e`.
@@ -433,18 +599,16 @@ install_docker_fedora() {
     else
         $SUDO dnf config-manager --add-repo "${repo_url}"
     fi
-    $SUDO dnf install -y docker-ce docker-ce-cli containerd.io \
-        docker-buildx-plugin docker-compose-plugin >/dev/null
+    pkg_install "${DOCKER_PACKAGES[@]}"
 }
 
 install_docker_rhel() {
     log_info "Installing Docker for RHEL/CentOS/Rocky/Alma..."
 
-    $SUDO yum install -y yum-utils >/dev/null
+    pkg_install yum-utils
     $SUDO yum-config-manager --add-repo \
         https://download.docker.com/linux/centos/docker-ce.repo >/dev/null
-    $SUDO yum install -y docker-ce docker-ce-cli containerd.io \
-        docker-buildx-plugin docker-compose-plugin >/dev/null
+    pkg_install "${DOCKER_PACKAGES[@]}"
 }
 
 install_docker_convenience() {
@@ -460,24 +624,18 @@ install_git() {
 
     log_step "Installing git"
 
-    case "${DISTRO_ID}" in
-        ubuntu|debian|linuxmint|pop)
+    case "$(distro_family)" in
+        debian)
             # The package lists may be empty or stale when Docker was already
             # there and nothing refreshed them.
-            $SUDO apt-get update -qq
-            $SUDO apt-get install -y -qq git >/dev/null
+            apt_update
             ;;
-        fedora)
-            $SUDO dnf install -y git >/dev/null
-            ;;
-        centos|rhel|rocky|almalinux|ol)
-            $SUDO yum install -y git >/dev/null
-            ;;
-        *)
+        other)
             log_error "Please install git manually, then re-run this script."
             exit 1
             ;;
     esac
+    pkg_install git
 
     log_ok "git installed"
 }
@@ -486,33 +644,84 @@ install_git() {
 
 REPO_URL="https://github.com/AM-Digital-Research-Environment/omeka-s-docker.git"
 
-checkout_release() {
-    # Pin the deployment to a known-good template state. By default: the
-    # latest release tag (tested by the template's CI). --edge stays on main;
-    # --ref deploys an exact tag/branch/commit.
-    if [[ -n "${BOOTSTRAP_REF}" ]]; then
-        log_info "Checking out requested ref '${BOOTSTRAP_REF}'..."
-        git -C "${PROJECT_DIR}" checkout -q "${BOOTSTRAP_REF}"
-        DEPLOYED_REF="${BOOTSTRAP_REF}"
-        log_ok "Deployed template at ${BOOTSTRAP_REF}"
-        return
-    fi
+# True when <dir> holds the omeka-s-docker template (any release so far), not
+# just some other Docker project.
+is_template_checkout() {
+    [[ -f "$1/docker-compose.yml" && -f "$1/Dockerfile" && -f "$1/.env.example" ]] &&
+        grep -qi 'omeka' "$1/docker-compose.yml"
+}
 
-    if [[ "${EDGE}" == "true" ]]; then
-        DEPLOYED_REF="main (edge)"
-        log_ok "Deploying template main branch (--edge)"
-        return
+# Removes what an interrupted or failed run left half-done (EXIT trap).
+cleanup() {
+    if [[ -n "${STAGING_DIR}" && -d "${STAGING_DIR}" ]]; then
+        $SUDO rm -rf "${STAGING_DIR}"
     fi
+    if [[ -n "${PROJECT_DIR}" ]]; then
+        rm -f "${PROJECT_DIR}/.env.tmp.$$"
+    fi
+}
 
-    local latest_tag
-    latest_tag=$(git -C "${PROJECT_DIR}" tag --list 'v*' --sort=-version:refname | head -n1)
-    if [[ -n "${latest_tag}" ]]; then
-        git -C "${PROJECT_DIR}" checkout -q "${latest_tag}"
-        DEPLOYED_REF="${latest_tag}"
-        log_ok "Deployed template at latest release: ${latest_tag}"
+# The newest release tag (vX.Y.Z) in <dir>; pre-releases such as v3.0.0-rc1
+# do not count.
+latest_release_tag() {
+    git -C "$1" tag --list 'v*' --sort=-version:refname \
+        | awk '/^v[0-9]+(\.[0-9]+)*$/ && !found { print; found = 1 }'
+}
+
+# Checks out a tag, branch or commit in <dir>. The ref is resolved first:
+# `git checkout <name>` alone also accepts a file name, and changes nothing.
+checkout_ref() {
+    local dir="$1" ref="$2"
+    if git -C "${dir}" rev-parse -q --verify "refs/tags/${ref}^{commit}" >/dev/null; then
+        git -C "${dir}" checkout -q "refs/tags/${ref}" --
+    elif git -C "${dir}" rev-parse -q --verify "refs/remotes/origin/${ref}^{commit}" >/dev/null; then
+        git -C "${dir}" checkout -q "${ref}" -- &&
+            git -C "${dir}" merge -q --ff-only "refs/remotes/origin/${ref}"
+    elif git -C "${dir}" rev-parse -q --verify "${ref}^{commit}" >/dev/null; then
+        git -C "${dir}" checkout -q --detach "${ref}" --
     else
-        DEPLOYED_REF="main (no releases found)"
-        log_warn "No release tags found — using the main branch."
+        log_error "The template has no tag, branch or commit named '${ref}'."
+        return 1
+    fi
+}
+
+# Puts the checkout in <dir> at the requested version and sets DEPLOYED_REF.
+# By default: the latest release tag (tested by the template's CI). --edge
+# takes main; --ref an exact tag, branch or commit.
+checkout_release() {
+    local dir="$1" ref label
+    if [[ -n "${BOOTSTRAP_REF}" ]]; then
+        ref="${BOOTSTRAP_REF}"
+        label="${ref}"
+    elif [[ "${EDGE}" == "true" ]]; then
+        ref="main"
+        label="main (edge)"
+    else
+        ref=$(latest_release_tag "${dir}")
+        label="${ref}"
+        if [[ -z "${ref}" ]]; then
+            log_warn "No release tags found — using the main branch."
+            ref="main"
+            label="main (no releases found)"
+        fi
+    fi
+    checkout_ref "${dir}" "${ref}" || return 1
+    DEPLOYED_REF="${label}"
+    log_ok "Template version: ${label}"
+}
+
+# "" when <dir> can take a fresh clone, else why it cannot.
+install_dir_problem() {
+    local dir="$1" content
+    if [[ ! -e "${dir}" && ! -L "${dir}" ]]; then
+        return
+    fi
+    if [[ ! -d "${dir}" ]]; then
+        echo "${dir} exists and is not a directory."
+    elif ! content=$($SUDO ls -A "${dir}"); then
+        echo "${dir} cannot be read."
+    elif [[ -n "${content}" ]]; then
+        echo "${dir} is not empty and does not contain the Omeka S template."
     fi
 }
 
@@ -521,65 +730,122 @@ clone_repo() {
 
     # Are we already inside the cloned repo? An explicit --dir /
     # OMEKA_INSTALL_DIR wins over the current directory.
-    if [[ -z "${OMEKA_INSTALL_DIR:-}" && -f "docker-compose.yml" && -f "Dockerfile" && -f ".env.example" ]]; then
+    if [[ -z "${OMEKA_INSTALL_DIR:-}" ]] && is_template_checkout .; then
         PROJECT_DIR="$(pwd)"
         log_ok "Already inside the project directory: ${PROJECT_DIR}"
         use_existing_checkout
         return
     fi
 
-    local default_dir="${OMEKA_INSTALL_DIR:-/opt/omeka-s}"
-    local install_dir
-    install_dir=$(ask "Installation directory" "${default_dir}")
+    local install_dir problem
+    while :; do
+        install_dir=$(ask "Installation directory" "${OMEKA_INSTALL_DIR:-/opt/omeka-s}")
+        # A prompt does not expand ~, and a relative path must survive a cd.
+        case "${install_dir}" in
+            "~")   install_dir="${HOME}" ;;
+            "~/"*) install_dir="${HOME}/${install_dir#??}" ;;
+            /*)    ;;
+            *)     install_dir="$(pwd)/${install_dir}" ;;
+        esac
 
-    if [[ -d "${install_dir}" && -f "${install_dir}/docker-compose.yml" ]]; then
-        # Absolute: later steps cd into it, then use ${PROJECT_DIR}/.env.
-        PROJECT_DIR="$(cd "${install_dir}" && pwd)"
-        log_ok "Existing checkout found at ${PROJECT_DIR}"
-        use_existing_checkout
-        return
-    fi
+        if is_template_checkout "${install_dir}"; then
+            PROJECT_DIR="$(cd "${install_dir}" && pwd)"
+            log_ok "Existing checkout found at ${PROJECT_DIR}"
+            use_existing_checkout
+            return
+        fi
 
-    install_git
-
-    log_info "Cloning repository..."
-    if [[ -d "${install_dir}" ]]; then
-        log_warn "Directory ${install_dir} exists but doesn't contain the project."
-        if ! ask_yes_no "Remove it and clone fresh?" "n"; then
-            log_error "Aborting."
+        problem=$(install_dir_problem "${install_dir}")
+        if [[ -z "${problem}" ]]; then
+            break
+        fi
+        log_error "${problem}"
+        log_info "Choose a new or empty directory; this script never deletes existing files."
+        if [[ "${NONINTERACTIVE}" == "true" ]]; then
             exit 1
         fi
-        $SUDO rm -rf "${install_dir}"
-    fi
+    done
 
-    $SUDO git clone "${REPO_URL}" "${install_dir}"
-    # If we cloned as root, give the current user ownership
-    if [[ -n "${SUDO}" && $EUID -ne 0 ]]; then
-        $SUDO chown -R "$(id -u):$(id -g)" "${install_dir}"
-    fi
-
+    install_git
+    clone_template "${install_dir}"
     PROJECT_DIR="$(cd "${install_dir}" && pwd)"
-    log_ok "Cloned to ${PROJECT_DIR}"
-
-    checkout_release
+    log_ok "Installed the template in ${PROJECT_DIR}"
 }
 
-# An existing checkout is used as it is: never moved to another ref. With a
-# .env it is an installed site (see detect_existing_install); without one it
-# gets a fresh configuration.
-use_existing_checkout() {
-    DEPLOYED_REF=$(git -C "${PROJECT_DIR}" describe --tags --always 2>/dev/null || echo "unknown")
-    log_info "Template checkout: ${DEPLOYED_REF} (left as it is)"
-    if [[ -n "${BOOTSTRAP_REF}" || "${EDGE}" == "true" ]]; then
-        log_warn "--ref/--edge only apply to a fresh clone; the existing checkout is not moved."
+# Clones next to <install_dir> and moves the result into place only once the
+# requested version is checked out, so a failure (a mistyped --ref, a network
+# error) leaves nothing that the next run would mistake for a checkout.
+clone_template() {
+    local install_dir="$1"
+    while [[ "${install_dir}" == */ ]]; do
+        install_dir="${install_dir%/}"
+    done
+    log_info "Cloning repository..."
+    $SUDO mkdir -p "$(dirname "${install_dir}")"
+    STAGING_DIR="${install_dir}.partial.$$"
+    if ! $SUDO git clone -q "${REPO_URL}" "${STAGING_DIR}"; then
+        log_error "Downloading the template failed (see above)."
+        cleanup
+        exit 1
     fi
+    # If we cloned as root, give the current user ownership
+    if [[ -n "${SUDO}" ]]; then
+        $SUDO chown -R "$(id -u):$(id -g)" "${STAGING_DIR}"
+    fi
+    # Marks the clone as ours: see use_existing_checkout.
+    git -C "${STAGING_DIR}" config omeka-bootstrap.managed true
+    if ! checkout_release "${STAGING_DIR}"; then
+        cleanup
+        exit 1
+    fi
+
+    if [[ -d "${install_dir}" ]] && ! $SUDO rmdir "${install_dir}" 2>/dev/null; then
+        # An empty directory that cannot be replaced, such as a mount point.
+        $SUDO cp -a "${STAGING_DIR}/." "${install_dir}/"
+        cleanup
+    else
+        $SUDO mv "${STAGING_DIR}" "${install_dir}"
+    fi
+    STAGING_DIR=""
+}
+
+# With a .env, a checkout is an installed site (see detect_existing_install)
+# and is never moved to another version. Without one, nothing is installed
+# yet: --ref/--edge apply, and a clone this script made in an earlier,
+# unfinished run moves to the latest release. A checkout the user made stays
+# where it is unless --ref/--edge asks otherwise.
+use_existing_checkout() {
+    local managed
     if [[ -f "${PROJECT_DIR}/.env" ]]; then
         EXISTING_INSTALL=true
+        describe_checkout
+        if [[ -n "${BOOTSTRAP_REF}" || "${EDGE}" == "true" ]]; then
+            log_warn "--ref/--edge only apply to a new installation; this one is not moved."
+        fi
         if [[ -n "${OMEKA_DOMAIN:-}" || -n "${OMEKA_HTTP_PORT:-}" ]]; then
             log_warn "--domain/--port only apply to a new installation; this one keeps the"
             log_warn "address already set in ${PROJECT_DIR}/.env (edit that file to change it)."
         fi
+        return
     fi
+
+    managed=$(git -C "${PROJECT_DIR}" config --get omeka-bootstrap.managed 2>/dev/null || true)
+    if [[ -z "${BOOTSTRAP_REF}" && "${EDGE}" != "true" && "${managed}" != "true" ]]; then
+        describe_checkout
+        return
+    fi
+    if ! git -C "${PROJECT_DIR}" fetch -q --tags origin; then
+        log_warn "Could not look for newer template versions; using what is already here."
+    fi
+    if ! checkout_release "${PROJECT_DIR}"; then
+        log_error "Could not switch ${PROJECT_DIR} to the requested version."
+        exit 1
+    fi
+}
+
+describe_checkout() {
+    DEPLOYED_REF=$(git -C "${PROJECT_DIR}" describe --tags --always 2>/dev/null || echo "unknown")
+    log_info "Template checkout: ${DEPLOYED_REF} (left as it is)"
 }
 
 # ── Existing installation ────────────────────────────────────────────────────
@@ -589,10 +855,11 @@ use_existing_checkout() {
 # nothing when the key is absent.
 env_value() {
     local key="$1" line value
-    line=$(grep -E "^[[:space:]]*${key}=" "${PROJECT_DIR}/.env" | tail -n1 || true)
+    local single="^'([^']*)'[[:space:]]*(#.*)?\$" double='^"(([^"\\]|\\.)*)"[[:space:]]*(#.*)?$'
+    line=$(grep -E "^[[:space:]]*(export[[:space:]]+)?${key}=" "${PROJECT_DIR}/.env" | tail -n1 || true)
     [[ -n "${line}" ]] || return 0
     value="${line#*=}"
-    if [[ "${value}" =~ ^\'(.*)\'[[:space:]]*$ || "${value}" =~ ^\"(.*)\"[[:space:]]*$ ]]; then
+    if [[ "${value}" =~ $single || "${value}" =~ $double ]]; then
         value="${BASH_REMATCH[1]}"
     else
         value="${value%% #*}"
@@ -616,8 +883,8 @@ detect_existing_install() {
     HTTP_PORT=$(env_value NGINX_PORT)
     HTTP_PORT="${HTTP_PORT:-80}"
     LEGACY_HOST_PROXY=false
-    # Compose prefers the shell's value over .env; so does the summary.
-    CADDY_TLS="${CADDY_TLS:-$(env_value CADDY_TLS)}"
+    # .env decides, not this shell's environment (see compose()).
+    CADDY_TLS=$(env_value CADDY_TLS)
 
     if [[ ":${compose_file}:" == *":compose.tls.yml:"* ]]; then
         ENABLE_HTTPS=true
@@ -645,7 +912,11 @@ run_existing_install() {
         exit 1
     fi
     detect_existing_install
-    log_ok "Keeping the existing configuration (.env is not modified)"
+    if grep -qxF "${ADMIN_BLOCK_START}" "${PROJECT_DIR}/.env"; then
+        log_info "An earlier run did not finish: completing it with its configuration."
+    else
+        log_ok "Keeping the existing configuration (.env is not modified)"
+    fi
     if [[ "${ENABLE_HTTPS}" == "true" ]]; then
         log_info "Mode: HTTPS via the bundled Caddy for ${DOMAIN_NAME}"
     elif [[ "${LEGACY_HOST_PROXY}" == "true" ]]; then
@@ -685,51 +956,16 @@ valid_port() {
     [[ "$1" =~ ^[1-9][0-9]{0,4}$ ]] && (( 10#$1 <= 65535 ))
 }
 
-ask_https() {
-    log_step "HTTPS Configuration"
-
-    # A domain passed via --domain / OMEKA_DOMAIN implies HTTPS.
-    if [[ -n "${DOMAIN_NAME}" ]]; then
-        DOMAIN_NAME="${DOMAIN_NAME,,}"
-        if ! valid_domain "${DOMAIN_NAME}"; then
-            log_error "'${DOMAIN_NAME}' is not a valid domain name (expected something like omeka.example.edu)."
-            exit 1
-        fi
-        ENABLE_HTTPS=true
-        log_ok "HTTPS will be enabled for ${DOMAIN_NAME} (domain provided)"
-    elif [[ "${NONINTERACTIVE}" == "true" ]]; then
-        ENABLE_HTTPS=false
-        log_ok "Non-interactive: HTTP only (pass --domain or set OMEKA_DOMAIN for HTTPS)"
-        return
-    else
-        echo >&2 ""
-        echo >&2 -e "  Omeka S can be served over ${BOLD}HTTPS${NC} with a free, automatically renewed"
-        echo >&2 -e "  Let's Encrypt certificate. This needs a domain name whose DNS already"
-        echo >&2 -e "  points to this server, and ports 80 and 443 reachable from the internet."
-        echo >&2 ""
-        echo >&2 -e "  ${BOLD}y${NC} — set up automatic HTTPS (recommended for a public site)"
-        echo >&2 -e "  ${BOLD}n${NC} — HTTP only (local/test machine, or behind an existing proxy)"
-        echo >&2 ""
-
-        if ! ask_yes_no "Enable automatic HTTPS?" "y"; then
-            ENABLE_HTTPS=false
-            log_ok "Skipping HTTPS — Omeka S will be available over HTTP"
-            return
-        fi
-        ENABLE_HTTPS=true
-        while :; do
-            DOMAIN_NAME=$(ask "Domain name (e.g. omeka.example.edu)" "")
-            DOMAIN_NAME="${DOMAIN_NAME,,}"
-            if valid_domain "${DOMAIN_NAME}"; then
-                break
-            fi
-            log_warn "Please enter a domain name such as omeka.example.edu (no http://, no slash)."
-        done
-        log_ok "HTTPS will be enabled for ${DOMAIN_NAME}"
+# Lowercases DOMAIN_NAME and exits if it is not a usable name.
+check_domain_name() {
+    DOMAIN_NAME=$(lower "${DOMAIN_NAME}")
+    if ! valid_domain "${DOMAIN_NAME}"; then
+        log_error "'${DOMAIN_NAME}' is not a valid domain name (expected something like omeka.example.edu)."
+        exit 1
     fi
+}
 
-    require_tls_overlay
-
+check_tls_settings() {
     case "${CADDY_TLS:-}" in
         ""|acme|internal) ;;
         *)
@@ -743,6 +979,53 @@ ask_https() {
     fi
 }
 
+ask_https() {
+    log_step "HTTPS Configuration"
+
+    # A domain passed via --domain / OMEKA_DOMAIN implies HTTPS.
+    if [[ -n "${DOMAIN_NAME}" ]]; then
+        check_domain_name
+        ENABLE_HTTPS=true
+        log_ok "HTTPS will be enabled for ${DOMAIN_NAME} (domain provided)"
+    elif [[ "${NONINTERACTIVE}" == "true" ]]; then
+        ENABLE_HTTPS=false
+        log_ok "Non-interactive: HTTP only (pass --domain or set OMEKA_DOMAIN for HTTPS)"
+        return
+    else
+        echo >&2 ""
+        echo >&2 -e "  Omeka S can be served over ${BOLD}HTTPS${NC} with a free, automatically renewed"
+        echo >&2 -e "  Let's Encrypt certificate. This needs a domain name whose DNS already"
+        echo >&2 -e "  points to this server, and ports 80 and 443 reachable from the internet."
+        echo >&2 ""
+        echo >&2 -e "  ${BOLD}y${NC} — set up automatic HTTPS (recommended for a public site)"
+        echo >&2 -e "  ${BOLD}n${NC} — HTTP only (local or test machine)"
+        echo >&2 ""
+        echo >&2 -e "  To put the site behind a web server you already run, answer n, then follow"
+        echo >&2 -e "  docs/PRODUCTION.md in the installation directory: NGINX_BIND and"
+        echo >&2 -e "  NGINX_TRUSTED_PROXY_CIDR in .env must be changed for that."
+        echo >&2 ""
+
+        if ! ask_yes_no "Enable automatic HTTPS?" "y"; then
+            ENABLE_HTTPS=false
+            log_ok "Skipping HTTPS — Omeka S will be available over HTTP"
+            return
+        fi
+        ENABLE_HTTPS=true
+        while :; do
+            DOMAIN_NAME=$(ask "Domain name (e.g. omeka.example.edu)" "")
+            DOMAIN_NAME=$(lower "${DOMAIN_NAME}")
+            if valid_domain "${DOMAIN_NAME}"; then
+                break
+            fi
+            log_warn "Please enter a domain name such as omeka.example.edu (no http://, no slash)."
+        done
+        log_ok "HTTPS will be enabled for ${DOMAIN_NAME}"
+    fi
+
+    require_tls_overlay
+    check_tls_settings
+}
+
 # HTTPS comes from the template's compose.tls.yml overlay, added in v2.9.0.
 # Stop rather than fall back to HTTP: the user asked for HTTPS.
 require_tls_overlay() {
@@ -751,9 +1034,8 @@ require_tls_overlay() {
     fi
     log_error "HTTPS needs template v2.9.0 or later, but the checkout in ${PROJECT_DIR}"
     log_error "(${DEPLOYED_REF:-unknown ref}) has no compose.tls.yml."
-    log_info "Re-run without --ref / BOOTSTRAP_REF to get the latest release, or with"
-    log_info "--ref v2.9.0 or newer. For an existing checkout: git -C ${PROJECT_DIR} fetch --tags"
-    log_info "and check out a newer tag. Or leave out --domain to install HTTP only."
+    log_info "Run this script again with --ref v2.9.0 or a newer release tag, or leave"
+    log_info "out --domain to install HTTP only."
     exit 1
 }
 
@@ -767,8 +1049,8 @@ port_listeners() {
     printf '%s\n' "${out}"
 }
 
-# Exits with a hint when something already listens on one of the ports.
-require_free_ports() {
+# Fails, with a hint, when something already listens on one of the ports.
+check_free_ports() {
     local port listeners program busy=false
     if ! command -v ss &>/dev/null; then
         log_warn "Cannot check whether port(s) $* are free ('ss' is not installed)."
@@ -794,11 +1076,12 @@ require_free_ports() {
     if [[ "${busy}" == "true" ]]; then
         if [[ "${ENABLE_HTTPS}" == "true" ]]; then
             log_info "HTTPS needs ports 80 and 443 to itself. Free them, or install HTTP only on"
-            log_info "another port (--port 8080, no --domain) behind the existing web server."
+            log_info "another port (--port 8080, no --domain) and set up the existing web server as"
+            log_info "a proxy: docs/PRODUCTION.md in ${PROJECT_DIR}."
         else
             log_info "Choose another port (--port, or OMEKA_HTTP_PORT), or free this one."
         fi
-        exit 1
+        return 1
     fi
     log_ok "Port(s) $* free"
 }
@@ -810,6 +1093,29 @@ host_addresses() {
         hostname -I 2>/dev/null | tr ' ' '\n' || true
         ip -o addr show 2>/dev/null | awk '{ split($4, a, "/"); print a[1] }' || true
     } | sed '/^$/d' | sort -u
+}
+
+# The addresses a name resolves to, one per line. Asks DNS directly where getent
+# can (glibc), so that /etc/hosts does not hide the public record. Status 2
+# means "not found"; anything else that this getent has no -s.
+resolve_domain() {
+    local out rc=0
+    out=$(getent -s hosts:dns ahosts "$1" 2>/dev/null) || rc=$?
+    if (( rc != 0 && rc != 2 )); then
+        out=$(getent ahosts "$1" 2>/dev/null || true)
+    fi
+    awk 'NF { print $1 }' <<< "${out}" | sort -u
+}
+
+# True when a line of <list 1> is also a line of <list 2>.
+any_line_in() {
+    local line
+    while IFS= read -r line; do
+        if [[ -n "${line}" ]] && grep -qxF -- "${line}" <<< "$2"; then
+            return 0
+        fi
+    done <<< "$1"
+    return 1
 }
 
 # Warns (and asks, interactively) when the domain does not resolve, or not to
@@ -825,11 +1131,21 @@ check_domain_dns() {
         return
     fi
 
-    local resolved own match=false
-    resolved=$(getent ahosts "${DOMAIN_NAME}" 2>/dev/null | awk '{ print $1 }' | sort -u || true)
+    local resolved public own
+    resolved=$(resolve_domain "${DOMAIN_NAME}")
+    # /etc/hosts often gives a server's own name a loopback address (127.0.1.1
+    # on Debian). That says nothing about the public DNS.
+    public=$(grep -vE '^(127\.|::1$)' <<< "${resolved}" || true)
+    if [[ -n "${resolved}" && -z "${public}" ]]; then
+        log_warn "This server resolves ${DOMAIN_NAME} to itself (${resolved//$'\n'/ }, usually from"
+        log_warn "/etc/hosts), so its public DNS record cannot be checked from here. Make sure"
+        log_warn "it points to this server's public IP address."
+        return
+    fi
+    resolved="${public}"
 
     if [[ -z "${resolved}" ]]; then
-        log_warn "${BOLD}${DOMAIN_NAME} does not resolve to any address.${NC}"
+        log_warn "${DOMAIN_NAME} does not resolve to any address."
         log_warn "Caddy cannot get a certificate until the domain has a DNS A record"
         log_warn "(and AAAA for IPv6) pointing to this server's public IP address."
         log_warn "Let's Encrypt allows only 5 identical certificates per week and limits"
@@ -847,15 +1163,17 @@ check_domain_dns() {
     fi
 
     own=$(host_addresses)
-    local addr
-    while IFS= read -r addr; do
-        if grep -qxF -- "${addr}" <<< "${own}"; then
-            match=true
-            break
-        fi
-    done <<< "${resolved}"
-
-    if [[ "${match}" == "true" ]]; then
+    local v4 v6
+    v4=$(grep -v ':' <<< "${resolved}" || true)
+    v6=$(grep ':' <<< "${resolved}" || true)
+    if any_line_in "${v4}" "${own}" && [[ -n "${v6}" ]] && ! any_line_in "${v6}" "${own}"; then
+        log_warn "The A record of ${DOMAIN_NAME} points to this server, but its AAAA (IPv6)"
+        log_warn "record does not: ${v6//$'\n'/ }. Let's Encrypt and most browsers try IPv6"
+        log_warn "first. Correct the AAAA record or remove it, or the certificate may fail."
+        confirm_dns_warning
+        return
+    fi
+    if any_line_in "${resolved}" "${own}"; then
         log_ok "${DOMAIN_NAME} resolves to this server"
         return
     fi
@@ -863,21 +1181,22 @@ check_domain_dns() {
     log_warn "these addresses is configured on this server."
     log_warn "That is normal behind NAT or on cloud servers whose public IP is not on the"
     log_warn "network interface. Otherwise fix the DNS record, or the certificate will fail."
+    confirm_dns_warning
+}
+
+confirm_dns_warning() {
     if [[ "${NONINTERACTIVE}" != "true" ]] && ! ask_yes_no "Continue?" "y"; then
         log_error "Stopped. Fix DNS, then run this script again."
         exit 1
     fi
 }
 
-# Pre-checks before anything is written or started.
-pre_launch_checks() {
+# HTTPS pre-checks, before anything is written or started. The HTTP port is
+# checked by ask_http_port.
+check_https_prerequisites() {
     log_step "Checking ports and DNS"
-    if [[ "${ENABLE_HTTPS}" == "true" ]]; then
-        require_free_ports 80 443
-        check_domain_dns
-    else
-        require_free_ports "${HTTP_PORT}"
-    fi
+    check_free_ports 80 443 || exit 1
+    check_domain_dns
 }
 
 # ── Configure environment ────────────────────────────────────────────────────
@@ -888,7 +1207,7 @@ generate_password() {
     # into `head` sends tr SIGPIPE (exit 141) once head closes the pipe, which
     # `set -euo pipefail` treats as fatal.
     local pw
-    pw=$(head -c 512 /dev/urandom | tr -dc 'A-Za-z0-9')
+    pw=$(head -c 512 /dev/urandom | LC_ALL=C tr -dc 'A-Za-z0-9')
     echo "${pw:0:24}"
 }
 
@@ -914,6 +1233,17 @@ env_quote_check() {
     if ! env_quote_ok "${value}"; then
         log_error "${name} cannot contain a single quote ('), a line break, or end with a backslash."
         log_info "Choose another value (or leave ${name} unset to have one generated)."
+        exit 1
+    fi
+}
+
+# Exits on a MySQL password that .env or the MySQL image cannot take: the
+# image mangles backslashes when it first creates the account.
+mysql_password_check() {
+    env_quote_check "MYSQL_PASSWORD" "$1"
+    if [[ "$1" == *\\* ]]; then
+        log_error "MYSQL_PASSWORD cannot contain a backslash (the MySQL image does not handle it)."
+        log_info "Choose another value (or leave MYSQL_PASSWORD unset to have one generated)."
         exit 1
     fi
 }
@@ -945,11 +1275,11 @@ valid_email() {
 }
 
 is_placeholder_email() {
-    [[ "${1,,}" =~ @example\.(com|org|net)$ ]]
+    [[ "$(lower "$1")" =~ @example\.(com|org|net)$ ]]
 }
 
-# Sets ADMIN_EMAIL. Interactively a real address is required: password-reset
-# mails (and, with HTTPS, Let's Encrypt's expiry warnings) go there.
+# Sets ADMIN_EMAIL. Interactively a real address is required: it is the login
+# name, and password resets go there once outgoing mail is set up.
 ask_admin_email() {
     if [[ "${NONINTERACTIVE}" == "true" ]]; then
         ADMIN_EMAIL="${OMEKA_ADMIN_EMAIL:-admin@example.com}"
@@ -959,19 +1289,34 @@ ask_admin_email() {
         fi
         log_info "Admin account email: ${ADMIN_EMAIL}"
         if is_placeholder_email "${ADMIN_EMAIL}"; then
-            log_warn "${ADMIN_EMAIL} is a placeholder: password-reset mails will go nowhere."
+            log_warn "${ADMIN_EMAIL} is a placeholder, not an address that can receive mail."
             log_warn "Set OMEKA_ADMIN_EMAIL, or change the address in the Omeka admin after logging in."
         fi
         return
     fi
     while :; do
-        ADMIN_EMAIL=$(ask "Admin account email (for password resets)" "${OMEKA_ADMIN_EMAIL:-}")
+        ADMIN_EMAIL=$(ask "Admin account email (your login name)" "${OMEKA_ADMIN_EMAIL:-}")
         if ! valid_email "${ADMIN_EMAIL}"; then
             log_warn "Please enter a valid email address, such as name@university.edu."
         elif is_placeholder_email "${ADMIN_EMAIL}"; then
             log_warn "example.com addresses receive no mail; please enter a real address."
         else
             break
+        fi
+    done
+}
+
+# Sets HTTP_PORT to a valid, free port; asks again until there is one.
+ask_http_port() {
+    while :; do
+        HTTP_PORT=$(ask "HTTP port for Omeka S" "${OMEKA_HTTP_PORT:-80}")
+        if ! valid_port "${HTTP_PORT}"; then
+            log_error "'${HTTP_PORT}' is not a valid port number (1-65535)."
+        elif check_free_ports "${HTTP_PORT}"; then
+            return
+        fi
+        if [[ "${NONINTERACTIVE}" == "true" ]]; then
+            exit 1
         fi
     done
 }
@@ -992,7 +1337,7 @@ configure_env() {
         ENV_MYSQL_PASSWORD=$(generate_password)
         log_ok "MySQL password generated (stored in .env)"
     fi
-    env_quote_check "MYSQL_PASSWORD" "${ENV_MYSQL_PASSWORD}"
+    mysql_password_check "${ENV_MYSQL_PASSWORD}"
 
     # Admin account: creating it here avoids the placeholder account the
     # template's installer would otherwise create.
@@ -1013,15 +1358,8 @@ configure_env() {
     # HTTP port. With HTTPS, the bundled Caddy owns ports 80/443 and nginx is
     # not published on the host at all.
     if [[ "${ENABLE_HTTPS}" != "true" ]]; then
-        HTTP_PORT=$(ask "HTTP port for Omeka S" "${OMEKA_HTTP_PORT:-80}")
-        if ! valid_port "${HTTP_PORT}"; then
-            log_error "'${HTTP_PORT}' is not a valid port number."
-            exit 1
-        fi
+        ask_http_port
     fi
-
-    # Checked before .env exists: a re-run with .env present keeps it as is.
-    pre_launch_checks
 
     ENV_SECRET_KEY=$(generate_secret_key)
     if (( ${#ENV_SECRET_KEY} != 44 )); then
@@ -1044,7 +1382,7 @@ write_env_file() {
     local env_file="${PROJECT_DIR}/.env"
     local tmp_file="${env_file}.tmp.$$"
 
-    env_quote_check "MYSQL_PASSWORD" "${ENV_MYSQL_PASSWORD}"
+    mysql_password_check "${ENV_MYSQL_PASSWORD}"
     env_quote_check "OMEKA_SECRET_KEY" "${ENV_SECRET_KEY}"
     env_quote_check "OMEKA_ADMIN_EMAIL" "${ADMIN_EMAIL}"
     env_quote_check "OMEKA_ADMIN_PASSWORD" "${ADMIN_PASSWORD}"
@@ -1132,15 +1470,23 @@ EOF
 # The template reads OMEKA_ADMIN_* only on the first install, and the php
 # container warns on every later start while OMEKA_ADMIN_PASSWORD is still
 # set. Once that install is done (php is healthy only after it), delete the
-# block from .env: the credentials are then shown once, in the summary.
+# block from .env: the credentials are then shown once, in the summary. If a
+# marker is missing or misplaced (edited by hand), only the OMEKA_ADMIN_* lines
+# go, never the settings after them.
 remove_admin_credentials() {
     local env_file="${PROJECT_DIR}/.env"
     local tmp_file="${env_file}.tmp.$$"
+    local first last has_block=0
+    first=$(grep -nxF "${ADMIN_BLOCK_START}" "${env_file}" | tail -n1 | cut -d: -f1 || true)
+    last=$(grep -nxF "${ADMIN_BLOCK_END}" "${env_file}" | tail -n1 | cut -d: -f1 || true)
+    if [[ -n "${first}" && -n "${last}" ]] && (( first < last )); then
+        has_block=1
+    fi
     (
         umask 077
-        awk -v start="${ADMIN_BLOCK_START}" -v end="${ADMIN_BLOCK_END}" '
-            $0 == start { skip = 1; next }
-            skip && $0 == end { skip = 0; drop_blank = 1; next }
+        awk -v has_block="${has_block}" -v start="${ADMIN_BLOCK_START}" -v end="${ADMIN_BLOCK_END}" '
+            $0 == start { skip = has_block; next }
+            $0 == end { drop_blank = skip; skip = 0; next }
             skip { next }
             /^OMEKA_ADMIN_(EMAIL|USERNAME|PASSWORD)=/ { next }
             drop_blank && $0 == "" { drop_blank = 0; next }
@@ -1148,6 +1494,8 @@ remove_admin_credentials() {
         ' "${env_file}" > "${tmp_file}"
     )
     chmod 600 "${tmp_file}"
+    # Run as root on a user's installation: the file stays the user's.
+    chown --reference="${env_file}" "${tmp_file}" 2>/dev/null || true
     mv -f "${tmp_file}" "${env_file}"
     ADMIN_CREDS_REMOVED=true
 }
@@ -1158,9 +1506,6 @@ finish_first_install() {
     log_step "Removing the admin password from .env"
     remove_admin_credentials
     log_ok "OMEKA_ADMIN_* removed from .env (only needed by the first install)"
-    # Compose prefers this shell's variables over .env: when the account came
-    # in through the environment, php would be recreated with it again.
-    unset OMEKA_ADMIN_EMAIL OMEKA_ADMIN_USERNAME OMEKA_ADMIN_PASSWORD
     start_and_wait
 }
 
@@ -1176,9 +1521,13 @@ configure_firewall() {
         ports=("${HTTP_PORT}/tcp")
     fi
 
-    # Only suggest firewall changes if a firewall is active
+    # Only suggest firewall changes if a firewall is active. Docker publishes
+    # ports past ufw and firewalld, so "no" does not keep a port closed.
+    local note="Docker usually publishes its ports past this firewall, whatever you answer here.
+    To keep the site private, use your provider's firewall or NGINX_BIND in .env."
     if command -v ufw &>/dev/null && $SUDO ufw status 2>/dev/null | grep -q "Status: active"; then
         log_step "Firewall detected (ufw)"
+        log_info "${note}"
         for p in "${ports[@]}"; do
             if ask_yes_no "Open port ${p} in ufw?" "y"; then
                 $SUDO ufw allow "${p}" comment "Omeka S" >/dev/null
@@ -1187,6 +1536,7 @@ configure_firewall() {
         done
     elif command -v firewall-cmd &>/dev/null && $SUDO firewall-cmd --state 2>/dev/null | grep -q "running"; then
         log_step "Firewall detected (firewalld)"
+        log_info "${note}"
         for p in "${ports[@]}"; do
             if ask_yes_no "Open port ${p} in firewalld?" "y"; then
                 $SUDO firewall-cmd --permanent --add-port="${p}" >/dev/null
@@ -1199,6 +1549,24 @@ configure_firewall() {
 
 # ── Build & Launch ───────────────────────────────────────────────────────────
 
+# Runs Docker Compose in the current directory with .env as the only source of
+# the site's settings. Compose prefers variables from the environment, so a
+# MYSQL_PASSWORD or OMEKA_ADMIN_PASSWORD passed to this script would otherwise
+# override .env, on an installed site too, and recreate its containers.
+compose() {
+    local name unset_args=()
+    for name in MYSQL_PASSWORD OMEKA_TITLE OMEKA_ADMIN_EMAIL OMEKA_ADMIN_USERNAME \
+        OMEKA_ADMIN_PASSWORD ACME_CA CADDY_TLS \
+        $(sed -nE 's/^[[:space:]]*(export[[:space:]]+)?([A-Za-z_][A-Za-z0-9_]*)=.*/\2/p' .env); do
+        case "${name}" in
+            PATH|HOME) ;;
+            *) unset_args+=(-u "${name}") ;;
+        esac
+    done
+    # Unquoted on purpose: COMPOSE_CMD is two or three words.
+    env "${unset_args[@]}" ${COMPOSE_CMD} "$@"
+}
+
 launch() {
     log_step "Building and starting Omeka S"
 
@@ -1207,7 +1575,7 @@ launch() {
     configure_firewall
 
     log_info "Building the Docker image (this may take a few minutes on first run)..."
-    if ! $COMPOSE_CMD build --pull 2>&1 | while IFS= read -r line; do
+    if ! compose build --pull 2>&1 | while IFS= read -r line; do
         printf >&2 '    %s\n' "${line}"
     done; then
         log_error "Building the Docker image failed (see the output above)."
@@ -1226,24 +1594,38 @@ launch() {
 # minutes. Compose's own --wait fails on an unhealthy or exited container
 # instead of mistaking it for a healthy one, and returns non-zero on timeout.
 start_and_wait() {
-    log_info "Starting services and waiting until they are healthy (up to 10 minutes)..."
-    if $COMPOSE_CMD up -d --wait --wait-timeout "${WAIT_TIMEOUT}"; then
+    local started="${SECONDS}"
+    log_info "Starting services and waiting until they are healthy (up to $(( WAIT_TIMEOUT / 60 )) minutes)..."
+    if compose up -d --wait --wait-timeout "${WAIT_TIMEOUT}"; then
         log_ok "All services are healthy"
         return 0
     fi
 
+    local timed_out=false
+    if (( SECONDS - started >= WAIT_TIMEOUT )); then
+        timed_out=true
+    fi
     echo >&2 ""
-    log_error "Omeka S did not become healthy within $(( WAIT_TIMEOUT / 60 )) minutes."
+    if [[ "${timed_out}" == "true" ]]; then
+        log_error "Omeka S did not become healthy within $(( WAIT_TIMEOUT / 60 )) minutes."
+    else
+        log_error "Omeka S could not be started: Docker Compose reported an error (see above)."
+    fi
     echo >&2 ""
     log_info "Service status:"
-    $COMPOSE_CMD ps >&2 || true
+    compose ps >&2 || true
     echo >&2 ""
     log_info "Last lines of the php service log:"
-    $COMPOSE_CMD logs --no-color --tail 30 php >&2 || true
+    compose logs --no-color --tail 30 php >&2 || true
     echo >&2 ""
-    log_info "What to do: read the log lines above for an error. A slow server may"
-    log_info "simply need more time: wait a few minutes, then check again with"
-    log_info "  cd ${PROJECT_DIR} && ${COMPOSE_CMD} ps"
+    if [[ "${timed_out}" == "true" ]]; then
+        log_info "What to do: read the log lines above for an error. A slow server may"
+        log_info "simply need more time: wait a few minutes, then check again with"
+        log_info "  cd ${PROJECT_DIR} && ${COMPOSE_CMD} ps"
+    else
+        log_info "What to do: read the messages above for an error, fix its cause, then run"
+        log_info "this script again; it keeps its configuration."
+    fi
     log_info "Too little memory (under 4 GB) is the most common cause of a failed start."
     if [[ "${ADMIN_CREDS_REMOVED}" == "true" ]]; then
         # Omeka itself is installed; the credentials are no longer in .env,
@@ -1309,8 +1691,19 @@ DONE
     fi
     echo ""
 
+    # The template's scripts call docker themselves.
+    local run="bash"
+    if [[ "${COMPOSE_CMD}" == sudo* ]]; then
+        run="sudo bash"
+    fi
+
     if [[ "${EXISTING_INSTALL}" == "true" ]]; then
-        echo -e "  ${BOLD}Existing configuration kept:${NC} this run changed nothing in .env."
+        if [[ "${ADMIN_CREDS_REMOVED}" == "true" ]]; then
+            echo -e "  ${BOLD}Earlier installation completed:${NC} its admin login was removed from .env,"
+            echo -e "  everything else in that file was kept."
+        else
+            echo -e "  ${BOLD}Existing configuration kept:${NC} this run changed nothing in .env."
+        fi
         echo -e "  To change settings, edit ${PROJECT_DIR}/.env by hand, then run"
         echo -e "  '${COMPOSE_CMD} up -d' in that directory."
         if [[ "${LEGACY_HOST_PROXY}" == "true" ]]; then
@@ -1361,16 +1754,16 @@ DONE
     echo -e "    ${COMPOSE_CMD} up -d         ${CYAN}# Start all services${NC}"
     echo ""
     echo -e "  ${BOLD}Module management:${NC}"
-    echo -e "    bash scripts/install-module.sh list       ${CYAN}# List available modules${NC}"
-    echo -e "    bash scripts/install-module.sh CSVImport  ${CYAN}# Install a module${NC}"
+    echo -e "    ${run} scripts/install-module.sh list       ${CYAN}# List available modules${NC}"
+    echo -e "    ${run} scripts/install-module.sh CSVImport  ${CYAN}# Install a module${NC}"
     echo ""
     echo -e "  ${BOLD}Keeping it up to date${NC} (run from ${PROJECT_DIR}):"
-    echo -e "    bash scripts/update-omeka.sh --dry-run  ${CYAN}# New Omeka S version (backs up first)${NC}"
+    echo -e "    ${run} scripts/update-omeka.sh --dry-run  ${CYAN}# New Omeka S version (backs up first)${NC}"
     # Added in template v2.3.0; an older --ref checkout doesn't have it.
     if [[ -f "${PROJECT_DIR}/scripts/update-extensions.sh" ]]; then
-        echo -e "    bash scripts/update-extensions.sh       ${CYAN}# Modules and themes, in place${NC}"
+        echo -e "    ${run} scripts/update-extensions.sh       ${CYAN}# Modules and themes, in place${NC}"
     fi
-    echo -e "    bash scripts/backup.sh                 ${CYAN}# Always before moving to a new template tag${NC}"
+    echo -e "    ${run} scripts/backup.sh                 ${CYAN}# Always before moving to a new template tag${NC}"
     echo -e "    Details: ${CYAN}https://github.com/AM-Digital-Research-Environment/omeka-s-docker#keeping-it-up-to-date${NC}"
     echo ""
 }
@@ -1379,15 +1772,21 @@ DONE
 
 main() {
     parse_args "$@"
+    trap cleanup EXIT
+    validate_inputs
     detect_interactivity
     banner
     preflight
     install_docker
     clone_repo
+    check_compose_version
     if [[ "${EXISTING_INSTALL}" == "true" ]]; then
         run_existing_install
     else
         ask_https
+        if [[ "${ENABLE_HTTPS}" == "true" ]]; then
+            check_https_prerequisites
+        fi
         configure_env
         launch
     fi

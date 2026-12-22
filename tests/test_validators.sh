@@ -45,4 +45,20 @@ for e in admin@example.edu admin@example.com.au admin@myexample.com webmaster@un
     assert_false "is_placeholder_email: not ${e}" is_placeholder_email "${e}"
 done
 
+for v in true TRUE yes Y on 1; do
+    assert_eq true "$(normalize_bool "${v}")" "normalize_bool: ${v} is true"
+done
+for v in "" false no 0 off nonsense; do
+    assert_eq false "$(normalize_bool "${v}")" "normalize_bool: '${v}' is false"
+done
+
+for v in 2.24.4 v2.24.4 2.24.10 2.30.0-ubuntu1 5.0.0 3.0; do
+    assert_true "version_at_least: ${v} is recent enough" version_at_least "${v}" 2.24.4
+done
+for v in 2.24.3 2.9.9 v1.99.99 2.24; do
+    assert_false "version_at_least: ${v} is too old" version_at_least "${v}" 2.24.4
+done
+version_at_least dev 2.24.4
+assert_eq 2 "$?" "version_at_least: 'dev' is not a version"
+
 finish

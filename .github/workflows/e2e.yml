@@ -199,6 +199,9 @@ jobs:
           fi
           echo "php container: OMEKA_ADMIN_PASSWORD not set: OK"
 
+      # The wrong passwords must not reach the containers: on an installed site
+      # .env is the only source of settings, although Compose itself prefers
+      # variables from the environment. Unchanged container ids prove it.
       - name: Re-run setup.sh on the installed site
         env:
           NONINTERACTIVE: "true"
@@ -206,10 +209,12 @@ jobs:
           cd "$OMEKA_INSTALL_DIR"
           sum_before=$(sudo sha256sum .env)
           images_before=$(docker compose ps -q | xargs docker inspect -f '{{.Config.Image}} {{.Image}}' | sort)
+          containers_before=$(docker compose ps -q | sort)
           cd "$GITHUB_WORKSPACE"
 
           rc=0
-          bash setup.sh > "$RUNNER_TEMP/rerun.log" 2>&1 || rc=$?
+          MYSQL_PASSWORD=not-the-real-one OMEKA_ADMIN_PASSWORD=not-the-real-one \
+            bash setup.sh > "$RUNNER_TEMP/rerun.log" 2>&1 || rc=$?
           cat "$RUNNER_TEMP/rerun.log"
           echo "setup.sh (second run) exited $rc"
           [[ "$rc" == 0 ]] || { echo "::error::The second run exited $rc"; exit 1; }
@@ -227,7 +232,9 @@ jobs:
           fi
           images_after=$(docker compose ps -q | xargs docker inspect -f '{{.Config.Image}} {{.Image}}' | sort)
           [[ "$images_before" == "$images_after" ]] || { echo "::error::Images changed on the second run"; exit 1; }
-          echo "Second run: exit 0, .env byte-identical, no rebuild: OK"
+          containers_after=$(docker compose ps -q | sort)
+          [[ "$containers_before" == "$containers_after" ]] || { echo "::error::The second run recreated containers"; exit 1; }
+          echo "Second run: exit 0, .env byte-identical, no rebuild, same containers: OK"
 
       - name: Site still answers after the second run
         run: |

@@ -25,17 +25,18 @@ At the end it prints the site's address and the admin login. **The admin passwor
 The commands above run the newest installer from `main`. For repeatable automation, replace `main` in the URL with a [release](https://github.com/AM-Digital-Research-Environment/am-omeka-s-docker-bootstrap/releases) tag. This pins the installer only; it still deploys the template's latest release unless you also pass `--ref <tag>`.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/AM-Digital-Research-Environment/am-omeka-s-docker-bootstrap/v1.0.1/setup.sh | bash
+curl -fsSL https://raw.githubusercontent.com/AM-Digital-Research-Environment/am-omeka-s-docker-bootstrap/v1.1.0/setup.sh | bash
 ```
 
 ## What the script does
 
 1. **Checks the server**: Linux distribution, memory (warns below about 4 GB) and free disk (warns below 10 GB).
-2. **Installs Docker and Git** if missing, from Docker's official repository.
-3. **Downloads the template** to `/opt/omeka-s` at its latest release tag.
+2. **Installs Docker and Git** if missing (Docker from its official repository). If your user has no direct access to Docker, the script uses `sudo` for it and asks whether to add you to the `docker` group. The default is no, because that group is as powerful as root.
+3. **Downloads the template** to `/opt/omeka-s` at its latest release tag. The directory must be new or empty: the script never deletes existing files.
 4. **Asks** whether you want HTTPS, the admin e-mail address, the site title and, without HTTPS, the HTTP port. It generates the admin password, the MySQL password and an encryption key.
 5. **Checks** that the ports are free and, with HTTPS, that the domain points to this server.
-6. **Writes `.env`**, the configuration file, readable only by its owner, and offers to open the ports if the ufw or firewalld firewall is active.
+   Invalid settings given as options or variables are reported at the very start, before anything is installed.
+6. **Writes `.env`**, the configuration file, readable only by its owner, and offers to open the ports if the ufw or firewalld firewall is active. Docker usually publishes its ports past these firewalls, so answering no does not keep the site private.
 7. **Builds and starts** the site and waits until every service is healthy (up to 10 minutes; the first start installs Omeka).
 8. **Removes the admin login from `.env`** once the account exists, and prints the summary.
 
@@ -59,7 +60,9 @@ curl -fsSL https://raw.githubusercontent.com/AM-Digital-Research-Environment/am-
 | | `ACME_CA` | Let's Encrypt | HTTPS: another certificate authority, e.g. Let's Encrypt staging |
 | | `CADDY_TLS` | none | HTTPS: `internal` for a certificate from Caddy's own authority (no public domain needed) |
 
-The last six only apply to a new installation. At the prompt the admin e-mail must be a real address, as password resets (and, with HTTPS, Let's Encrypt's expiry warnings) go there. Without prompts, set `OMEKA_ADMIN_EMAIL`, or change the placeholder in the Omeka admin later.
+Switches accept `true`, `yes`, `on` or `1`. The last six variables only apply to a new installation. `MYSQL_PASSWORD` cannot contain a backslash or a single quote, `OMEKA_ADMIN_PASSWORD` no single quote.
+
+The admin e-mail is the login name, so at the prompt it must be a real address. Password resets go there too, but **the site sends no e-mail until you configure a mail server**: set `OMEKA_SMTP_HOST` and the related settings in `.env` (described in the template's `.env.example`). Without prompts, set `OMEKA_ADMIN_EMAIL`, or change the placeholder in the Omeka admin later.
 
 ```bash
 # No prompts: HTTP only, on port 8080
@@ -97,7 +100,7 @@ curl -fsSL https://raw.githubusercontent.com/AM-Digital-Research-Environment/am-
 
 More in the template's [Bundled HTTPS (Caddy)](https://github.com/AM-Digital-Research-Environment/omeka-s-docker/blob/main/docs/PRODUCTION.md#bundled-https-caddy).
 
-**Without HTTPS**, nginx listens on the chosen port, and the script sets `NGINX_TRUSTED_PROXY_CIDR=192.0.2.1/32` so nginx ignores client-supplied `X-Forwarded-*` headers (which could otherwise dodge the admin-login rate limit or pose as HTTPS). Plain HTTP is meant for test installs.
+**Without HTTPS**, nginx listens on the chosen port, and the script sets `NGINX_TRUSTED_PROXY_CIDR=192.0.2.1/32` so nginx ignores client-supplied `X-Forwarded-*` headers (which could otherwise dodge the admin-login rate limit or pose as HTTPS). Plain HTTP is meant for test installs. To put the site behind a web server you already run, install without HTTPS, then change `NGINX_BIND` and `NGINX_TRUSTED_PROXY_CIDR` in `.env` as described in the template's [production guide](https://github.com/AM-Digital-Research-Environment/omeka-s-docker/blob/main/docs/PRODUCTION.md).
 
 ### Installations from earlier versions of this script
 
@@ -105,11 +108,13 @@ Earlier versions installed Caddy on the host (`/etc/caddy/Caddyfile`) in front o
 
 ## Running it again
 
-Running the script again on an installed site (a directory with a `.env`) is safe. It keeps `.env` unchanged, regenerates nothing, asks nothing beyond the installation directory, starts the site if needed, waits until it is healthy and prints the address. `--domain`, `--port`, `--ref` and `--edge` have no effect then (the script says so): to change a setting, edit `.env` and run `docker compose up -d` in the installation directory.
+Running the script again on an installed site (a directory with a `.env`) is safe. It keeps `.env` unchanged, regenerates nothing, asks nothing beyond the installation directory, starts the site if needed, waits until it is healthy and prints the address. Options and environment variables such as `--domain`, `--ref` or `MYSQL_PASSWORD` have no effect then: `.env` alone decides. To change a setting, edit `.env` and run `docker compose up -d` in the installation directory.
+
+If an earlier run stopped before writing `.env`, nothing is installed yet: the script asks its questions again, and `--ref` and `--edge` apply. Without them it takes the latest release, unless you cloned the template yourself; then your checkout stays as it is.
 
 ## If something goes wrong
 
-If the site is not healthy after 10 minutes, the script stops with exit status 2 and shows each service's status and the last lines of the application log. Look there for an error. Too little memory (under 4 GB) is the most common cause; a slow server may just need a few more minutes. To look further (put `sudo` in front if Docker says permission denied):
+If the services cannot be started, or are not healthy after 10 minutes, the script stops with exit status 2 and shows each service's status and the last lines of the application log. Look there for an error. Too little memory (under 4 GB) is the most common cause; a slow server may just need a few more minutes. To look further (put `sudo` in front if Docker says permission denied):
 
 ```bash
 cd /opt/omeka-s
@@ -139,14 +144,18 @@ cd /opt/omeka-s
 bash scripts/backup.sh
 git fetch --tags
 git checkout <new-tag>
+docker compose build --pull db        # with HTTPS: docker compose build --pull db caddy
 bash scripts/rebuild-code.sh --pull   # rebuilds and restarts php and web
-docker compose up -d                  # applies changes to the other services
+docker compose up -d                  # restarts the other services on their new images
 ```
+
+MySQL and Caddy have their own images, which `rebuild-code.sh` does not build. If you use the template's search profile, add `typesense` to the build line.
 
 ## Requirements
 
 - Ubuntu, Debian, Fedora, Rocky Linux or Alma Linux. Linux Mint and Pop!_OS use Ubuntu's Docker packages; they and Alma are not part of the automated tests. Other distributions try Docker's convenience install script.
 - Root or `sudo` access.
+- Docker Compose 2.24.4 or later, if Docker is already installed.
 - Recommended: 4 GB of memory and 10 GB of free disk. A 2 GB server installs but can run out of memory under load or during a module upgrade.
 - For HTTPS: see [HTTPS](#https).
 
@@ -155,7 +164,7 @@ docker compose up -d                  # applies changes to the other services
 The [workflows](.github/workflows/) test the installer on every pull request and once a week, so a new template release that breaks fresh installs shows up here first:
 
 - **Lint**: ShellCheck and the unit tests in `tests/`.
-- **HTTP install**: a full install on a fresh runner against the latest template release, with a real admin login, then a second run on the installed site.
+- **HTTP install**: a full install on a fresh runner against the latest template release, with a real admin login, then a second run on the installed site, which must not change it.
 - **HTTPS install**: a full install with the bundled Caddy, using Caddy's internal certificate authority; checks the redirect to HTTPS, HSTS and the `Secure` login cookie.
 - **Docker installation**: the Docker setup on Debian, Ubuntu, Fedora and Rocky containers.
 
